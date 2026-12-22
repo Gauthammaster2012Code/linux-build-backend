@@ -1,5 +1,9 @@
 name: Qualify Linux images
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  # Temporary: runs the matrix from this branch, because workflow_dispatch needs the file on main. Do not merge.
+  push:
+    branches: [claude/festive-archimedes-67r7pl]
 permissions:
   contents: read
 jobs:
@@ -8,7 +12,7 @@ jobs:
     timeout-minutes: 330
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 8
       matrix:
         distro: [debian, ubuntu]
         profile: [minimal, xfce]
