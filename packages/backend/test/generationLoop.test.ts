@@ -99,3 +99,28 @@ it("accepts a request that describes its packages in a sentence", async () => {
   });
   expect(r.kind).toBe("accepted");
 });
+
+describe("package repair", () => {
+  const reply = (...packages: string[]) => ({ text: JSON.stringify({ spec: { name: "x", packages } }) });
+  const resolvePackages = async (spec: { packages: string[] }) => ({ found: [], missing: spec.packages.filter((p) => p === "nodejs-lts") });
+
+  it("lets the model correct a package name the user never listed", async () => {
+    const callModel = vi.fn().mockResolvedValueOnce(reply("git", "nodejs-lts")).mockResolvedValueOnce(reply("git", "nodejs"));
+    const r = await runGenerationLoop({ prompt: "a box for Node.js work", maxAttempts: 3, callModel, resolvePackages });
+    expect(r).toMatchObject({ kind: "accepted", spec: { packages: ["git", "nodejs"] } });
+    expect(callModel.mock.calls[1]![0].at(-1).content).toContain("Replace each");
+  });
+
+  it("still keeps packages the user listed when the model repairs another name", async () => {
+    const callModel = vi.fn().mockResolvedValueOnce(reply("git", "nodejs-lts")).mockResolvedValueOnce(reply("nodejs"));
+    const r = await runGenerationLoop({ prompt: "Node.js work\nPackages: git", maxAttempts: 3, callModel, resolvePackages });
+    expect(r).toMatchObject({ kind: "unsupported", reasons: [{ requirement: "Package git" }] });
+  });
+
+  it("does not substitute an unavailable package the user listed", async () => {
+    const callModel = vi.fn().mockResolvedValueOnce(reply("nodejs-lts")).mockResolvedValueOnce(reply("nodejs"));
+    const r = await runGenerationLoop({ prompt: "Packages: nodejs-lts", maxAttempts: 3, callModel, resolvePackages });
+    expect(r).toMatchObject({ kind: "unsupported", reasons: [{ requirement: "Package nodejs-lts" }] });
+    expect(callModel.mock.calls[1]![0].at(-1).content).toContain("explicitly listed: nodejs-lts");
+  });
+});

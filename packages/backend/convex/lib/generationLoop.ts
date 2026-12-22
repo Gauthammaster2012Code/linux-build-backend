@@ -141,7 +141,6 @@ export async function runGenerationLoop(deps: GenerationDeps): Promise<Generatio
       const distroLabel = getDistroInfo(evaluation.spec.distro).label;
       record.outcome = "unresolved_packages";
       record.issues = [`Packages not found in ${distroLabel}: ${resolution.missing.join(", ")}`];
-      for (const name of evaluation.spec.packages) required.add(name);
       lastMissing = { distroLabel, names: resolution.missing };
       messages.push(
         { role: "assistant", content: result.text.slice(0, EXCERPT_CHARS) },
@@ -149,7 +148,11 @@ export async function runGenerationLoop(deps: GenerationDeps): Promise<Generatio
           role: "user",
           content: buildRepairMessage([
             `These packages do not exist in the official ${distroLabel} archive for amd64: ${resolution.missing.join(", ")}.`,
-            "Keep all package names. If unavailable, report unsupported with an official alternative for user review.",
+            "Replace each with the exact official binary package name. If no official package provides the requested software, add it to unsupported instead.",
+            // Only names the user typed are fixed; the model may correct its own guesses.
+            ...(required.size
+              ? [`Do not rename or remove packages the user explicitly listed: ${[...required].join(", ")}. If one is unavailable, add it to unsupported.`]
+              : []),
           ]),
         },
       );

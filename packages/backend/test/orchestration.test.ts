@@ -284,10 +284,18 @@ describe("submission", () => {
     await as.mutation(api.builds.cancel, { buildId: b.buildId });
     const attempt = { attempt: 1, outcome: "error", issues: [], inputTokens: 7, outputTokens: 3 };
     const outcome = { kind: "failed", code: "provider_error", message: "late response" };
+    const usage = () => t.run((ctx) => ctx.db.query("usageRecords").collect());
+    const submitted = await usage();
+    // Both requests share a timestamp, so completion has to tell them apart by build.
+    expect(submitted[0]!.at).toBe(submitted[1]!.at);
+    vi.advanceTimersByTime(1_000);
     await t.mutation(internal.generation.complete, { generationRequestId, outcome: { ...outcome, attempts: [attempt] } });
+    const completed = await t.run((ctx) => ctx.db.get(generationRequestId));
+    vi.advanceTimersByTime(1_000);
     await t.mutation(internal.generation.complete, { generationRequestId, outcome: { ...outcome, attempts: [] } });
-    const records = await t.run((ctx) => ctx.db.query("usageRecords").collect());
-    expect(records[0]!.at).toBe(records[1]!.at);
+    expect(await t.run((ctx) => ctx.db.get(generationRequestId))).toEqual(completed);
+    const records = await usage();
+    expect(records.map((r) => r.at)).toEqual(submitted.map((r) => r.at));
     expect(records.find((r) => r.buildId === a.buildId)?.modelCalls).toBe(0);
     expect(records.find((r) => r.buildId === b.buildId)).toMatchObject({ modelCalls: 1, inputTokens: 7, outputTokens: 3 });
     expect(await t.run((ctx) => ctx.db.get(generationRequestId))).toMatchObject({ status: "cancelled", attempts: [attempt] });
