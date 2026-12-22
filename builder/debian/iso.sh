@@ -64,6 +64,13 @@ lb config \
 
 cp "$work/packages.iso.list" config/package-lists/linxgen.list.chroot
 
+# live-build's GRUB menu waits for a key forever, which hangs headless machines and the boot tests.
+mkdir -p config/bootloaders/grub-pc
+{
+  echo 'set timeout=3'
+  cat /usr/share/live/build/bootloaders/grub-pc/config.cfg
+} >config/bootloaders/grub-pc/config.cfg
+
 inc=config/includes.chroot
 install -D -m 0755 /builder/rootfs/boot-marker.sh "$inc/usr/local/lib/linxgen/boot-marker.sh"
 install -D -m 0755 /builder/rootfs/configure.sh "$inc/usr/local/lib/linxgen/configure.sh"
