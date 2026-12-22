@@ -38,6 +38,7 @@ import type * as lib_storageBudget from "../lib/storageBudget.js";
 import type * as maintenance from "../maintenance.js";
 import type * as orchestrator from "../orchestrator.js";
 import type * as profiles from "../profiles.js";
+import type * as projects from "../projects.js";
 import type * as providers from "../providers.js";
 import type * as runner from "../runner.js";
 import type * as saves from "../saves.js";
@@ -80,6 +81,7 @@ declare const fullApi: ApiFromModules<{
   maintenance: typeof maintenance;
   orchestrator: typeof orchestrator;
   profiles: typeof profiles;
+  projects: typeof projects;
   providers: typeof providers;
   runner: typeof runner;
   saves: typeof saves;

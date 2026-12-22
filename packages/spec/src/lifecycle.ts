@@ -1,6 +1,7 @@
 export const BUILD_STATUSES = [
   "generating",
   "validating",
+  "ready_for_review",
   "queued",
   "preparing",
   "building",
@@ -13,7 +14,7 @@ export const BUILD_STATUSES = [
 ] as const;
 export type BuildStatus = (typeof BUILD_STATUSES)[number];
 
-export const TERMINAL_BUILD_STATUSES: readonly BuildStatus[] = ["succeeded", "failed", "cancelled", "timed_out"];
+export const TERMINAL_BUILD_STATUSES: readonly BuildStatus[] = ["ready_for_review", "succeeded", "failed", "cancelled", "timed_out"];
 export const ACTIVE_RUNNER_STATUSES: readonly BuildStatus[] = ["preparing", "building", "verifying", "uploading"];
 
 /** Stages a runner may report, in order. */
@@ -24,7 +25,8 @@ const FAILURES: BuildStatus[] = ["failed", "cancelled", "timed_out"];
 
 const TRANSITIONS: Record<BuildStatus, readonly BuildStatus[]> = {
   generating: ["validating", ...FAILURES],
-  validating: ["generating", "queued", ...FAILURES],
+  ready_for_review: [],
+  validating: ["ready_for_review", "generating", "queued", ...FAILURES],
   // Runner loss before any output is verified may put a build back in the queue for a new attempt.
   queued: ["preparing", ...FAILURES],
   preparing: ["queued", "building", ...FAILURES],
@@ -88,6 +90,7 @@ export type FailureCode = (typeof FAILURE_CODES)[number];
 export const STATUS_LABELS: Record<BuildStatus, string> = {
   generating: "Generating configuration",
   validating: "Validating configuration",
+  ready_for_review: "Ready for review",
   queued: "Queued",
   preparing: "Preparing runner",
   building: "Building",

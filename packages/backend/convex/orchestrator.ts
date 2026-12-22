@@ -27,6 +27,12 @@ export const tick = internalMutation({
   args: {},
   handler: async (ctx) => {
     const settings = await getSettings(ctx);
+    // Bound queue residence even when every worker is busy or an owner is blocked.
+    const expired = await ctx.db.query("builds").withIndex("by_status", q =>
+      q.eq("status", "queued").lt("statusChangedAt", Date.now() - 24 * 60 * 60_000)).take(20);
+    for (const build of expired) {
+      await failBuild(ctx, build._id, "timed_out", "No worker was available for 24 hours. Check runner capacity before retrying.");
+    }
     const active: Doc<"builds">[] = [];
     for (const status of ACTIVE_RUNNER_STATUSES) {
       active.push(...(await ctx.db.query("builds").withIndex("by_status", (q) => q.eq("status", status)).collect()));
@@ -214,7 +220,7 @@ export async function handleLostAttempt(ctx: MutationCtx, attemptId: Id<"attempt
   const anyVerified = build.outputResults.some((r) => r.status === "verified");
   const canRequeue = attempt.number < TIMING.maxAttemptsPerBuild && !anyVerified && build.status !== "uploading";
   if (canRequeue) {
-    await transitionBuild(ctx, build._id, "queued", { currentAttemptId: undefined }, {
+    await transitionBuild(ctx, build._id, "queued", { currentAttemptId: undefined, deadlineAt: undefined, queuedAt: Date.now() }, {
       level: "warning",
       message: `${reason} Retrying on a new runner.`,
     });

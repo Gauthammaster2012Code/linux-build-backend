@@ -14,7 +14,7 @@ import {
 import type { RunnerApiClient } from "./api";
 import type { RunnerEnv, ToolchainLock } from "./config";
 import type { Exec } from "./exec";
-import { buildManifest, checkRequestedPackages, parseDpkgManifest } from "./manifest";
+import { buildManifest, checkRequestedPackages, parseDpkgManifest, parseInventory, parseTimings, releaseDigests } from "./manifest";
 import { ApiError } from "./http";
 import { Reporter } from "./reporter";
 import { uploadFile, type UploadedFile } from "./upload";
@@ -47,7 +47,9 @@ class AbortedError extends Error {}
 interface OutputState {
   output: OutputType;
   built: boolean;
+  timings: Record<string, number>;
   verification: Verification;
+  architectures: Map<string, string>;
   installed: Map<string, string>;
   requested: { name: string; version: string }[];
   artifact?: UploadedFile;
@@ -108,12 +110,14 @@ export async function runPipeline(deps: PipelineDeps): Promise<PipelineResult> {
 
   const run = async (step: string, command: string, args: string[]) => {
     ensureRunning();
+    const started = Date.now();
     reporter.line(`$ ${step}`);
     const res = await deps.exec(command, args, {
       cwd: work,
       signal: controller.signal,
       onLine: (line) => reporter.line(line),
     });
+    reporter.line(JSON.stringify({ step, durationMs: Date.now() - started, exitCode: res.exitCode, aborted: res.aborted }));
     if (res.aborted) throw new AbortedError(abortReason ?? "aborted");
     if (res.exitCode !== 0) throw new StepError(step, res.exitCode);
   };
@@ -123,7 +127,7 @@ export async function runPipeline(deps: PipelineDeps): Promise<PipelineResult> {
   const states = new Map<OutputType, OutputState>(
     spec.outputs.map((o) => [
       o,
-      { output: o, built: false, verification: { requestedPackagesPresent: false }, installed: new Map(), requested: [] },
+      { output: o, built: false, timings: {}, verification: { requestedPackagesPresent: false }, installed: new Map(), architectures: new Map(), requested: [] },
     ]),
   );
   let failure: FinishRequest["failure"];
@@ -135,16 +139,20 @@ export async function runPipeline(deps: PipelineDeps): Promise<PipelineResult> {
     reporter.event("info", `${STATUS_LABELS.preparing}: ${distro.label}, ${spec.profile} profile, outputs ${spec.outputs.join(" + ")}`);
     const files = renderWorkspace(spec, { buildId: claim.buildId, attemptId: env.attemptId }, deps.lock);
     writeWorkspace(work, files);
-    await sudo("host setup", "host-setup.sh");
+    // Container builds check Docker themselves and do not require QEMU or KVM.
+    if (spec.outputs.includes("iso")) await sudo("host setup", "host-setup.sh");
 
     await reporter.setStage("building");
     for (const state of states.values()) {
       ensureRunning();
       reporter.event("info", `Building ${state.output}`, state.output);
+      const started = Date.now();
       try {
         await sudo(`build ${state.output}`, state.output === "iso" ? "build-iso.sh" : "container/build.sh", work);
+        const inventory = parseInventory(readFileSync(path.join(out, `${state.output}-packages.tsv`), "utf8"));
+        state.installed = inventory.installed;
+        state.architectures = inventory.architectures;
         state.built = true;
-        state.installed = parseDpkgManifest(readFileSync(path.join(out, `${state.output}-packages.tsv`), "utf8"));
         const check = checkRequestedPackages(spec.packages, state.installed);
         state.requested = check.packages;
         state.verification.requestedPackagesPresent = check.present;
@@ -152,8 +160,10 @@ export async function runPipeline(deps: PipelineDeps): Promise<PipelineResult> {
         reporter.event("info", `Built ${state.output} with ${state.installed.size} installed packages`, state.output);
       } catch (e) {
         if (e instanceof AbortedError) throw e;
-        state.error = e instanceof StepError ? `The ${state.output} build failed (exit code ${e.exitCode}).` : String(e);
+        state.error = e instanceof StepError ? `The ${state.output} build failed (exit code ${e.exitCode}). Check the build log for repository errors, unavailable packages and dependency conflicts.` : String(e);
         reporter.event("error", state.error, state.output);
+      } finally {
+        state.timings.buildMs = Date.now() - started;
       }
     }
     if (![...states.values()].some((s) => s.built)) {
@@ -165,6 +175,7 @@ export async function runPipeline(deps: PipelineDeps): Promise<PipelineResult> {
     for (const state of states.values()) {
       if (!state.built) continue;
       ensureRunning();
+      const started = Date.now();
       if (state.output === "iso") {
         const timeout = String(spec.profile === "xfce" ? 900 : 600);
         for (const mode of ["bios", "uefi"] as const) {
@@ -184,7 +195,7 @@ export async function runPipeline(deps: PipelineDeps): Promise<PipelineResult> {
           } catch (e) {
             if (e instanceof AbortedError) throw e;
             state.verification[mode === "bios" ? "biosBoot" : "uefiBoot"] = "failed";
-            state.error ??= `The ${mode.toUpperCase()} boot test failed.`;
+            state.error ??= `The ${mode.toUpperCase()} boot test failed. Check the serial log for boot or display manager errors.`;
             reporter.event("error", `Boot test (${mode.toUpperCase()}) failed`, "iso");
           }
         }
@@ -201,6 +212,7 @@ export async function runPipeline(deps: PipelineDeps): Promise<PipelineResult> {
           reporter.event("error", "Container smoke test failed", "container");
         }
       }
+      state.timings.verifyMs = Date.now() - started;
     }
 
     await reporter.setStage("uploading");
@@ -213,13 +225,32 @@ export async function runPipeline(deps: PipelineDeps): Promise<PipelineResult> {
         if (passed) {
           const file = path.join(out, state.output === "iso" ? "linxgen.iso" : "container.tar.gz");
           reporter.event("info", `Uploading ${state.output} artifact`, state.output);
+          const uploadStarted = Date.now();
           state.artifact = await upload(api, file, { kind: state.output, fileName: artifactFileName(spec, state.output) }, {
             signal: controller.signal,
           });
+          state.timings.imageUploadAndReadbackMs = Date.now() - uploadStarted;
         }
         const image = deps.lock.images[`${spec.distro.family}-${spec.distro.release}`]!;
         const toolchainFile = path.join(out, "iso-toolchain.tsv");
+        const metadata = (key: string) => {
+          const file = path.join(out, `${state.output}-${key}.tsv`);
+          return existsSync(file) ? readFileSync(file, "utf8") : "";
+        };
+        const mirrors = deps.lock.mirrors;
+        const timings = { ...parseTimings(metadata("timings")), ...state.timings };
+        reporter.line(JSON.stringify({ output: state.output, timings }));
         const manifestDoc = buildManifest({
+          configuration: spec,
+          architectures: state.architectures,
+          timings,
+          repositories: {
+            main: mirrors[spec.distro.family],
+            security: spec.distro.family === "debian" ? mirrors.debianSecurity : mirrors.ubuntuSecurity,
+            releases: releaseDigests(metadata("releases")),
+            toolchainReleases: releaseDigests(metadata("toolchain-releases")),
+            snapshot: null,
+          },
           output: state.output,
           buildId: claim.buildId,
           attemptId: env.attemptId,
@@ -237,7 +268,7 @@ export async function runPipeline(deps: PipelineDeps): Promise<PipelineResult> {
             ? { artifact: { fileName: artifactFileName(spec, state.output), sizeBytes: state.artifact.sizeBytes, sha256: state.artifact.sha256 } }
             : {}),
         });
-        const manifestPath = path.join(env.workRoot, `${state.output}-manifest.json`);
+        const manifestPath = path.join(work, `${state.output}-manifest.json`);
         writeFileSync(manifestPath, JSON.stringify(manifestDoc, null, 2));
         state.manifest = await upload(api, manifestPath, {
           kind: "manifest",
@@ -284,9 +315,9 @@ export async function runPipeline(deps: PipelineDeps): Promise<PipelineResult> {
   const image = deps.lock.images[`${spec.distro.family}-${spec.distro.release}`]!;
   const outputs: OutputResult[] = [...states.values()].map((s) => ({
     output: s.output,
-    status: s.artifact && !s.error ? "verified" : "failed",
-    ...(s.artifact ? { artifactUploadId: s.artifact.uploadId } : {}),
-    ...(s.manifest ? { manifestUploadId: s.manifest.uploadId } : {}),
+    status: s.artifact && s.manifest && !s.error ? "verified" : "failed",
+    ...(s.artifact ? { artifactUploadId: s.artifact.uploadId, artifactSha256: s.artifact.sha256 } : {}),
+    ...(s.manifest ? { manifestUploadId: s.manifest.uploadId, manifestSha256: s.manifest.sha256 } : {}),
     verification: s.verification,
     installedPackageCount: s.installed.size,
     requestedPackages: s.requested.slice(0, 200),
@@ -323,7 +354,7 @@ export function overallFailure(
 
 async function killLeftovers(deps: PipelineDeps, attemptId: string) {
   try {
-    await deps.exec("sudo", ["-n", "docker", "rm", "-f", `linxgen-iso-${attemptId}`], { onLine: () => undefined });
+    await deps.exec("sudo", ["-n", "docker", "rm", "-f", `linxgen-iso-${attemptId}`, `linxgen-preflight-${attemptId}`], { onLine: () => undefined });
   } catch {
     // nothing to clean up
   }

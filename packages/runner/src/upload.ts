@@ -141,6 +141,30 @@ export async function uploadFile(
     await handle.close();
   }
   const parts = [...etags.entries()].sort(([a], [b]) => a - b).map(([partNumber, etag]) => ({ partNumber, etag }));
-  await api.uploadComplete(uploadId, parts);
+  const { readBackUrl } = await api.uploadComplete(uploadId, parts);
+  // A multipart ETag and Content-Length alone cannot establish byte equality.
+  const hash = createHash("sha256");
+  let bytes = 0;
+  try {
+    const response = await fetchImpl(readBackUrl, {
+      redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(30 * 60_000)]),
+    });
+    if (!response.ok || !response.body) throw new Error("Missing upload");
+    const reader = response.body.getReader();
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > size) {
+        await reader.cancel();
+        throw new Error("Excess bytes");
+      }
+      hash.update(value);
+    }
+  } catch {
+    // Fetch errors can contain the signed URL.
+    throw new Error("Stored artifact readback failed. Check object storage availability and retry.");
+  }
+  if (bytes !== size || hash.digest("hex") !== sha256) throw new Error("Stored artifact size or SHA-256 mismatch.");
   return { uploadId, sizeBytes: size, sha256 };
 }

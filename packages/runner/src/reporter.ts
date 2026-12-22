@@ -1,3 +1,4 @@
+import { redactBuildLog } from "@linxgen/spec";
 import { appendFileSync } from "node:fs";
 import {
   MAX_LOG_BATCH_BYTES,
@@ -80,7 +81,7 @@ export class Reporter {
   private redact(text: string): string {
     let out = text;
     for (const s of this.opts.secrets ?? []) if (s) out = out.split(s).join("***");
-    return out;
+    return redactBuildLog(out);
   }
 
   line(raw: string) {

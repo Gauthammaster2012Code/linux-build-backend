@@ -193,6 +193,7 @@ export const overview = query({
     }
     return {
       active,
+      workerUtilization: active / settings.maxActiveBuildsGlobal,
       queued,
       unresolvedErrors,
       settings,

@@ -7,9 +7,7 @@ import { mutation, query, type QueryCtx } from "./_generated/server";
 import { appError, requireMember, requireOwnedBuild } from "./lib/access";
 import { appendEvent, requestCancel, unfinishedBuilds } from "./lib/buildOps";
 import { getSettings } from "./lib/settings";
-import { startGeneration } from "./generation";
-
-const CLIENT_REQUEST_ID = /^[A-Za-z0-9_-]{8,64}$/;
+import { findReplay, startGeneration } from "./generation";
 
 function summarize(b: Doc<"builds">) {
   return {
@@ -104,7 +102,7 @@ async function artifactSummaries(ctx: QueryCtx, build: Doc<"builds">) {
       verification: a.verification,
       status: a.status,
       expiresAt: a.expiresAt,
-      downloadable: a.status === "available" && a.expiresAt > Date.now() && (a.verified || a.kind === "log" || a.kind === "manifest"),
+      downloadable: !a.readbackPending && a.status === "available" && a.expiresAt > Date.now() && (a.verified || a.kind === "log" || a.kind === "manifest"),
     }));
 }
 
@@ -130,6 +128,7 @@ export const get = query({
       preferences: generation?.preferences,
       provider: generation ? { source: generation.provider.source, kind: generation.provider.kind, model: generation.provider.model } : null,
       generationAttempts: generation?.attempts.map((a) => ({ attempt: a.attempt, outcome: a.outcome, issues: a.issues })) ?? [],
+      revisionId: build.specRevisionId,
       spec: spec ?? null,
       specRevision: revision
         ? {
@@ -197,18 +196,16 @@ export const retry = mutation({
   args: { buildId: v.id("builds"), clientRequestId: v.string() },
   handler: async (ctx, { buildId, clientRequestId }) => {
     const { profile, build } = await requireOwnedBuild(ctx, buildId);
-    if (!CLIENT_REQUEST_ID.test(clientRequestId)) throw appError("INVALID_REQUEST", "Invalid request id.");
-    const existing = await ctx.db
-      .query("builds")
-      .withIndex("by_owner_client", (q) => q.eq("ownerId", profile._id).eq("clientRequestId", clientRequestId))
-      .unique();
-    if (existing) return { buildId: existing._id };
+    const replay = await findReplay(ctx, profile._id, clientRequestId, { retryOf: buildId });
+    if (replay) return { buildId: replay };
+    if (build.status === "ready_for_review") throw appError("INVALID_STATE", "Start the reviewed revision from its project.");
     if (!TERMINAL_BUILD_STATUSES.includes(build.status)) throw appError("INVALID_STATE", "Only finished builds can be retried.");
 
     if (!build.specRevisionId) {
       const request = build.generationRequestId ? await ctx.db.get(build.generationRequestId) : null;
       if (!request) throw appError("INVALID_STATE", "The original request is unavailable.");
       const newId = await startGeneration(ctx, profile, {
+        reviewOnly: build.reviewOnly,
         prompt: request.prompt,
         clientRequestId,
         preferences: request.preferences,
@@ -245,5 +242,24 @@ export const retry = mutation({
     await appendEvent(ctx, created, { level: "info", message: "Retry queued with the same configuration revision.", stage: "queued" });
     await ctx.scheduler.runAfter(0, internal.orchestrator.tick, {});
     return { buildId: newId };
+  },
+});
+
+// A bounded per-build view. Durations accumulate across retries and repeated validation.
+export const telemetry = query({
+  args: { buildId: v.id("builds") },
+  handler: async (ctx, { buildId }) => {
+    const { build } = await requireOwnedBuild(ctx, buildId);
+    const files = await ctx.db.query("artifacts").withIndex("by_build", q => q.eq("buildId", buildId)).collect();
+    const end = build.finishedAt ?? Date.now();
+    const stages: Record<string, number> = { ...build.stageMs };
+    if (!build.finishedAt) stages[build.status] = (stages[build.status] ?? 0) + Math.max(0, end - build.statusChangedAt);
+    return {
+      durationMs: end - build.createdAt, stages, queueMs: stages.queued ?? null,
+      retryCount: Math.max(0, build.attemptCount - 1), failureCode: build.failure?.code ?? null,
+      resolutionMs: build.resolution?.durationMs ?? null,
+      packageCacheHitRate: build.resolution?.lookups ? build.resolution.hits / build.resolution.lookups : null,
+      storedBytes: files.reduce((n, file) => n + (file.status === "available" ? file.sizeBytes : 0), 0),
+    };
   },
 });

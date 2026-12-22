@@ -21,7 +21,8 @@ security_mirror=$(read_env_value SECURITY_MIRROR "$env_file")
 validate_package_list "$work/packages.iso.list"
 
 log "installing live-build toolchain"
-apt-get update -q
+apt-get -o APT::Update::Error-Mode=any -o Acquire::Retries=2 update -q
+sha256sum /var/lib/apt/lists/*InRelease >"$work/out/iso-toolchain-releases.tsv"
 apt-get install -y -q --no-install-recommends \
   live-build debootstrap squashfs-tools xorriso grub-pc-bin grub-efi-amd64-bin grub-common \
   mtools dosfstools cpio ca-certificates debian-archive-keyring >/dev/null
@@ -83,11 +84,18 @@ fi
 HOOK
 
 log "running live-build"
+start=$SECONDS
 lb build 2>&1
+printf 'liveBuildSeconds\t%s\n' "$((SECONDS-start))" >>"$work/out/iso-timings.tsv"
+# live-build may already have removed the signed repository lists.
+if compgen -G "$lb_dir/chroot/var/lib/apt/lists/*InRelease" >/dev/null; then
+  sha256sum "$lb_dir"/chroot/var/lib/apt/lists/*InRelease >"$work/out/iso-releases.tsv"
+fi
 
 iso=$(find "$lb_dir" -maxdepth 1 -name 'linxgen-*.iso' -print -quit)
 [[ -n $iso ]] || die "live-build did not produce an ISO"
 mv "$iso" "$work/out/linxgen.iso"
-# shellcheck disable=SC2016 # dpkg-query format string, not shell
-chroot "$lb_dir/chroot" dpkg-query -W -f='${Package}\t${Version}\n' >"$work/out/iso-packages.tsv"
+
 rm -rf "$lb_dir"
+
+bash /builder/verify/iso-filesystem.sh "$work"

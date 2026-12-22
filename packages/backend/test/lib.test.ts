@@ -5,7 +5,7 @@ import { checkRunnerClaims, verifyRunnerOidcToken, type RunnerTrust } from "../c
 import { pkcs1ToPkcs8Pem, createAppJwt } from "../convex/lib/github";
 import { completeOrRecoverUpload, ObjectStorage, StorageError, storageKeyFor } from "../convex/lib/objectStorage";
 import { chatJson, ProviderError } from "../convex/lib/providers";
-import { parseMadison, pickLaunchpadEntry } from "../convex/lib/packages";
+import { parseMadison, pickLaunchpadEntry, resolvePackagesInArchive, ResolverUnavailableError } from "../convex/lib/packages";
 import { pickBuildsToStart } from "../convex/lib/scheduling";
 import { decideUnclaimed } from "../convex/orchestrator";
 import { ConfigError, deriveB2Region, runnerTrustConfig, storageConfig, TIMING } from "../convex/lib/config";
@@ -396,4 +396,10 @@ describe("multipart completion recovery", () => {
       completeOrRecoverUpload({ completeMultipartUpload: failing, headObject: async () => ({ sizeBytes: 99 }) }, upload, parts),
     ).rejects.toThrow("NoSuchUpload");
   });
+});
+
+it("does not cache malformed archive responses as missing packages", async () => {
+  for (const distro of [{ family: "debian", release: "13" }, { family: "ubuntu", release: "24.04" }] as const) {
+    await expect(resolvePackagesInArchive(distro, ["git"], async () => new Response("<html>unavailable</html>"))).rejects.toBeInstanceOf(ResolverUnavailableError);
+  }
 });

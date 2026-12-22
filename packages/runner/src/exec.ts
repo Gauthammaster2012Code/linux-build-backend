@@ -51,7 +51,7 @@ export const execCommand: Exec = (command, args, opts) =>
       cwd: opts.cwd,
       env: opts.env ?? process.env,
       shell: false,
-      detached: true,
+      detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
     });
     const out = lineSplitter((l) => opts.onLine(l, "stdout"));
@@ -63,7 +63,9 @@ export const execCommand: Exec = (command, args, opts) =>
     let killTimer: NodeJS.Timeout | undefined;
     const killGroup = (sig: NodeJS.Signals) => {
       try {
-        if (child.pid) process.kill(-child.pid, sig);
+        // Windows has no POSIX process groups. Signal the child directly there.
+        if (process.platform === "win32") child.kill(sig);
+        else if (child.pid) process.kill(-child.pid, sig);
       } catch {
         // the process group already exited
       }

@@ -46,20 +46,25 @@ export const getForDownload = internalQuery({
     const a = await ctx.db.get(artifactId);
     if (!a || a.ownerId !== profile._id) throw appError(ERR.notFound, "Artifact not found.");
     if (a.status !== "available" || a.expiresAt <= Date.now()) throw appError("EXPIRED", "This artifact has expired.");
-    if ((a.kind === "iso" || a.kind === "container") && !a.verified) {
+    if (a.readbackPending || ((a.kind === "iso" || a.kind === "container") && !a.verified)) {
       throw appError("UNVERIFIED", "This artifact did not pass verification and cannot be downloaded.");
     }
-    return { storageKey: a.storageKey, fileName: a.fileName };
+    return { storageKey: a.storageKey, fileName: a.fileName, sha256: a.sha256, sizeBytes: a.sizeBytes, expiresAt: a.expiresAt };
   },
 });
 
 /** Returns a short-lived signed URL after the ownership check. File bytes go directly from temporary storage (Backblaze B2) to the browser. */
 export const downloadUrl = action({
   args: { artifactId: v.id("artifacts") },
-  handler: async (ctx, { artifactId }): Promise<{ url: string; expiresAt: number }> => {
+  handler: async (ctx, { artifactId }): Promise<{ url: string; expiresAt: number; sizeBytes: number; sha256: string }> => {
     const a = await ctx.runQuery(internal.artifacts.getForDownload, { artifactId });
     const storage = new ObjectStorage(storageConfig());
-    const url = await storage.presignDownload(a.storageKey, a.fileName, TIMING.presignedDownloadSeconds);
-    return { url, expiresAt: Date.now() + TIMING.presignedDownloadSeconds * 1000 };
+    const head = await storage.headObject(a.storageKey);
+    if (!head || head.sizeBytes !== a.sizeBytes) throw appError("INTEGRITY_ERROR", "Stored file missing or truncated. Rebuild the image.");
+    const now = Date.now();
+    const ttl = Math.min(TIMING.presignedDownloadSeconds, Math.floor((a.expiresAt - now) / 1000));
+    if (ttl < 1) throw appError("EXPIRED", "This artifact has expired.");
+    const url = await storage.presignDownload(a.storageKey, a.fileName, ttl);
+    return { url, expiresAt: now + ttl * 1000, sha256: a.sha256, sizeBytes: a.sizeBytes };
   },
 });

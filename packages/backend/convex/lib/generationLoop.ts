@@ -10,7 +10,7 @@ import {
   type UnsupportedRequirement,
 } from "@linxgen/spec";
 import { ProviderError, type ChatMessage, type ChatResult } from "./providers";
-import { ResolverUnavailableError, type PackageResolution, type ResolvedPackage } from "./packages";
+import { packageHint, ResolverUnavailableError, type PackageResolution, type ResolvedPackage } from "./packages";
 
 export interface GenerationAttemptRecord {
   attempt: number;
@@ -55,6 +55,11 @@ export async function runGenerationLoop(deps: GenerationDeps): Promise<Generatio
     { role: "system", content: buildSystemPrompt(deps.preferences) },
     { role: "user", content: buildUserMessage(deps.prompt) },
   ];
+  // Include explicit package lists in the contract even on the first model response.
+  const required = new Set<string>();
+  for (const match of deps.prompt.matchAll(/^\s*packages?\s*:\s*([^\n]+)/gim)) {
+    for (const name of match[1]!.split(/[,\s]+/)) if (/^[a-z0-9][a-z0-9+.-]+$/.test(name) && name !== "and") required.add(name);
+  }
   let lastMissing: { distroLabel: string; names: string[] } | null = null;
 
   for (let attempt = 1; attempt <= deps.maxAttempts; attempt++) {
@@ -95,6 +100,15 @@ export async function runGenerationLoop(deps: GenerationDeps): Promise<Generatio
       continue;
     }
 
+    const omitted = [...required].filter(name => !evaluation.spec.packages.includes(name));
+    if (omitted.length) {
+      record.outcome = "unsupported";
+      record.issues = ["Omitted requested packages: " + omitted.join(", ")];
+      return { kind: "unsupported", reasons: omitted.map(name => ({
+        requirement: "Package " + name,
+        reason: "The proposed configuration omitted this package. Confirm an available alternative or edit the package list.",
+      })), attempts };
+    }
     let resolution: PackageResolution | null;
     try {
       resolution = await deps.resolvePackages(evaluation.spec);
@@ -114,6 +128,7 @@ export async function runGenerationLoop(deps: GenerationDeps): Promise<Generatio
       const distroLabel = getDistroInfo(evaluation.spec.distro).label;
       record.outcome = "unresolved_packages";
       record.issues = [`Packages not found in ${distroLabel}: ${resolution.missing.join(", ")}`];
+      for (const name of evaluation.spec.packages) required.add(name);
       lastMissing = { distroLabel, names: resolution.missing };
       messages.push(
         { role: "assistant", content: result.text.slice(0, EXCERPT_CHARS) },
@@ -121,7 +136,7 @@ export async function runGenerationLoop(deps: GenerationDeps): Promise<Generatio
           role: "user",
           content: buildRepairMessage([
             `These packages do not exist in the official ${distroLabel} archive for amd64: ${resolution.missing.join(", ")}.`,
-            "Replace each with the exact official binary package name. If no official package provides the requested software, add it to unsupported instead.",
+            "Keep all package names. If unavailable, report unsupported with an official alternative for user review.",
           ]),
         },
       );
@@ -143,7 +158,7 @@ export async function runGenerationLoop(deps: GenerationDeps): Promise<Generatio
       kind: "unsupported",
       reasons: lastMissing.names.map((name) => ({
         requirement: `Package ${name}`,
-        reason: `No package named ${name} exists in the official ${lastMissing!.distroLabel} archive.`,
+        reason: `No package named ${name} exists in the official ${lastMissing!.distroLabel} archive.` + packageHint(name, lastMissing!.distroLabel.toLowerCase().startsWith("debian") ? "debian" : "ubuntu"),
       })),
       attempts,
     };

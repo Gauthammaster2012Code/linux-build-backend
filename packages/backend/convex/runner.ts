@@ -1,3 +1,4 @@
+import { redactBuildLog } from "@linxgen/spec";
 import { v } from "convex/values";
 import {
   isForwardStage,
@@ -169,7 +170,7 @@ export const recordEvents = internalMutation({
         attemptId: attempt._id,
         seq: args.seq,
         at: now,
-        lines: args.logLines.slice(0, 500).map((l) => l.slice(0, MAX_LOG_LINE_CHARS)),
+        lines: args.logLines.slice(0, 500).map((l) => redactBuildLog(l).slice(0, MAX_LOG_LINE_CHARS)),
       });
       // The retained count lives on the attempt so pruning reads only the batches it deletes.
       const retained = (attempt.logBatchCount ?? 0) + 1;
@@ -254,6 +255,7 @@ export const recordUploadStart = internalMutation({
         .withIndex("by_attempt_kind", (q) => q.eq("attemptId", check.attempt._id).eq("kind", args.kind))
         .collect()
     ).find((u) => u.fileName === args.fileName && u.status !== "aborted");
+    if (existing && (existing.sha256 !== args.sha256 || existing.sizeBytes !== args.sizeBytes)) return reject(409, "upload_conflict");
     if (existing) return { ok: true as const, uploadId: existing._id, duplicateOf: args.storageUploadId };
     // Checked here, inside the serializable mutation, so concurrent uploads cannot overshoot the budget together.
     const settings = await getSettings(ctx);
@@ -287,7 +289,7 @@ export const completeUpload = internalMutation({
     if (upload.status === "completed" && upload.artifactId) return { ok: true as const, artifactId: upload.artifactId };
     if (upload.status !== "uploading") return reject(409, "upload_not_active");
     if (args.actualSizeBytes !== upload.sizeBytes) {
-      await ctx.db.patch(upload._id, { status: "aborted" });
+      // Leave this reservation for retryable cleanup if deleting the bad object fails.
       await recordOpsError(ctx, "storage", `Upload size mismatch for ${upload.fileName}`, { buildId: upload.buildId, attemptId: upload.attemptId });
       return reject(422, "size_mismatch");
     }
@@ -306,6 +308,7 @@ export const completeUpload = internalMutation({
       sha256: upload.sha256,
       // ISOs and containers become downloadable only after the finish report confirms verification.
       verified: false,
+      readbackPending: upload.kind === "log" || upload.kind === "manifest",
       status: "available",
       // Provisional; the finish report restarts the retention period when the build ends.
       expiresAt: now + retentionMs(settings),
@@ -352,12 +355,18 @@ export const finish = internalMutation({
       return u && u.kind === kind && u.status === "completed" ? u.artifactId : undefined;
     };
 
+    // The runner reports log IDs only after streaming the object back and checking its digest.
+    const logId = completedArtifact(body.logUploadId, "log");
+    if (logId) await ctx.db.patch(logId, { readbackPending: false });
+
     // Files are kept for the retention period counted from when the build finishes, not from when each upload ended.
     const keepUntil = now + retentionMs(await getSettings(ctx));
     for (const u of uploads.values()) {
       if (u.status === "completed" && u.artifactId) await ctx.db.patch(u.artifactId, { expiresAt: keepUntil });
     }
 
+    const revision = build.specRevisionId ? await ctx.db.get(build.specRevisionId) : null;
+    const required = revision?.spec.packages as string[] | undefined;
     const results: Doc<"builds">["outputResults"] = [];
     for (const output of build.requestedOutputs) {
       const r = body.outputs.find((o) => o.output === output);
@@ -368,10 +377,20 @@ export const finish = internalMutation({
       const artifactId = completedArtifact(r.artifactUploadId, output);
       const manifestArtifactId = completedArtifact(r.manifestUploadId, "manifest");
       const passed = verificationPassed(output, r.verification);
-      const verified = r.status === "verified" && passed && Boolean(artifactId);
+      const image = artifactId && await ctx.db.get(artifactId);
+      const manifest = manifestArtifactId && await ctx.db.get(manifestArtifactId);
+      const manifestMatches = manifest?.status === "available" && manifest.sha256 === r.manifestSha256 &&
+        manifest.fileName.endsWith("-" + output + "-manifest.json");
+      if (manifestMatches) await ctx.db.patch(manifest._id, { readbackPending: false });
+      const packages = new Map(r.requestedPackages.map((p) => [p.name, p.version.trim()]));
+      const evidence = required && required.every((name) => packages.get(name)) &&
+        r.installedPackageCount >= Math.max(1, required.length) &&
+        image?.status === "available" && image.sha256 === r.artifactSha256 && manifestMatches;
+      const verified = Boolean(r.status === "verified" && passed && evidence && !r.error &&
+        body.status === "completed" && !build.cancelRequestedAt && build.status === "uploading");
       let error = r.error;
       if (!verified && !error) {
-        error = !passed ? "Verification did not pass." : !artifactId ? "The artifact upload did not complete." : "Output failed.";
+        error = !passed ? "Verification did not pass." : !artifactId ? "The artifact upload did not complete." : "Missing or inconsistent manifest, package or checksum evidence. Rebuild with the current runner.";
       }
       if (artifactId) {
         await ctx.db.patch(artifactId, {
@@ -421,16 +440,14 @@ export const finish = internalMutation({
     } else if (explicitFailure) {
       await finishAttempt(ctx, attempt._id, "failed", explicitFailure);
       build = await failBuild(ctx, build._id, explicitFailure.code, explicitFailure.message.slice(0, 2000));
+    } else if (body.status === "completed" && build.status !== "uploading") {
+      await finishAttempt(ctx, attempt._id, "failed");
+      build = await failBuild(ctx, build._id, "internal_error", "The runner finished without completing the upload stage.");
     } else if (allVerified && body.status === "completed") {
-      if (build.status !== "uploading") {
-        await finishAttempt(ctx, attempt._id, "failed", { code: "internal_error", message: `Finished from ${build.status}` });
-        build = await failBuild(ctx, build._id, "internal_error", "The runner finished without completing the upload stage.");
-      } else {
-        await finishAttempt(ctx, attempt._id, "succeeded");
-        build = await transitionBuild(ctx, build._id, "succeeded", {}, {
-          message: `All outputs verified and uploaded (${results.map((r) => r.output).join(" + ")}).`,
-        });
-      }
+      await finishAttempt(ctx, attempt._id, "succeeded");
+      build = await transitionBuild(ctx, build._id, "succeeded", {}, {
+        message: `All outputs verified and uploaded (${results.map((r) => r.output).join(" + ")}).`,
+      });
     } else if (someVerified && failedResults.length > 0) {
       const ok = results.filter((r) => r.status === "verified").map((r) => r.output);
       const message = `Partial result: ${ok.join(", ")} verified; ${failedResults.map((r) => `${r.output} failed (${r.error ?? "unknown error"})`).join("; ")}.`;

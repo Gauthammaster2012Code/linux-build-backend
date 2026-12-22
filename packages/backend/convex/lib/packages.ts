@@ -71,7 +71,11 @@ async function resolveDebian(names: string[], codename: string, fetchImpl: Fetch
   for (let i = 0; i < names.length; i += 40) {
     const batch = names.slice(i, i + 40);
     const url = `https://qa.debian.org/madison.php?package=${encodeURIComponent(batch.join(" "))}&table=debian&s=${codename}&text=on`;
-    for (const [k, v] of parseMadison(await fetchText(fetchImpl, url), codename)) found.set(k, v);
+    const text = await fetchText(fetchImpl, url);
+    if (text.split("\n").some(line => line.trim() && (line.split("|").length !== 4 || line.split("|").some(field => !field.trim())))) {
+      throw new ResolverUnavailableError("Unexpected Debian archive response");
+    }
+    for (const [k, v] of parseMadison(text, codename)) found.set(k, v);
   }
   return { found: names.flatMap((n) => found.get(n) ?? []), missing: names.filter((n) => !found.has(n)) };
 }
@@ -88,8 +92,16 @@ async function resolveUbuntu(names: string[], series: string, fetchImpl: FetchLi
           `https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedBinaries` +
           `&binary_name=${encodeURIComponent(name)}&exact_match=true&status=Published&ws.size=20` +
           `&distro_arch_series=${encodeURIComponent(archSeries)}`;
-        const body = JSON.parse(await fetchText(fetchImpl, url)) as { entries?: LaunchpadEntry[] };
-        return [name, pickLaunchpadEntry(name, body.entries ?? [])] as const;
+        const text = await fetchText(fetchImpl, url);
+        try {
+          const body = JSON.parse(text) as { entries: LaunchpadEntry[] };
+          if (!Array.isArray(body.entries) || body.entries.some(e => !e.binary_package_name || !e.binary_package_version || !e.pocket || !e.component_name)) {
+            throw new Error("Invalid package metadata");
+          }
+          return [name, pickLaunchpadEntry(name, body.entries)] as const;
+        } catch {
+          throw new ResolverUnavailableError("Unexpected Ubuntu archive response");
+        }
       }),
     );
     for (const [name, pkg] of results) {
@@ -107,4 +119,14 @@ export async function resolvePackagesInArchive(distro: Distro, names: string[], 
   return distro.family === "debian"
     ? resolveDebian(names, info.codename, fetchImpl)
     : resolveUbuntu(names, info.codename, fetchImpl);
+}
+
+/** Suggestions are informational. Only the user can approve a change in package selection. */
+export function packageHint(name: string, family: string) {
+  const replacements: Record<string, string> = {
+    "nodejs-lts": "nodejs", docker: "docker.io", python: "python3", redis: "redis-server",
+    ...(family === "debian" ? { firefox: "firefox-esr" } : {}),
+  };
+  const suggestion = Object.hasOwn(replacements, name) ? replacements[name] : undefined;
+  return suggestion ? " Consider " + suggestion + " and revalidate." : " Check the binary package name and release.";
 }

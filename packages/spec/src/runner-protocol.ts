@@ -137,7 +137,7 @@ export const uploadCompleteRequestSchema = z
       .max(10_000),
   })
   .strict();
-export const uploadCompleteResponseSchema = z.object({ artifactId: z.string() });
+export const uploadCompleteResponseSchema = z.object({ artifactId: z.string(), readBackUrl: z.string().url() });
 
 export const packageVersionSchema = z.object({
   name: z.string().regex(PACKAGE_NAME_PATTERN),
@@ -167,6 +167,8 @@ export const outputResultSchema = z
     output: z.enum(OUTPUTS),
     status: z.enum(["verified", "failed"]),
     artifactUploadId: z.string().optional(),
+    artifactSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    manifestSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     manifestUploadId: z.string().optional(),
     verification: verificationSchema,
     installedPackageCount: z.number().int().nonnegative(),
@@ -201,4 +203,13 @@ export const MAX_UPLOAD_BYTES = UPLOAD_PART_SIZE_BYTES * MAX_UPLOAD_PARTS;
 
 export function partCountFor(sizeBytes: number, partSize = UPLOAD_PART_SIZE_BYTES): number {
   return Math.max(1, Math.ceil(sizeBytes / partSize));
+}
+
+// Strip credentials before persistence, including query strings from presigned object URLs.
+export function redactBuildLog(value: string): string {
+  return value
+    .replace(/(https?:\/\/[^\s?#]+)\?[^\s]+/gi, "$1?[redacted]")
+    .replace(/(https?:\/\/)[^/\s@]+@/gi, "$1***@")
+    .replace(/(\b(?:authorization|cookie|set-cookie)\s*:\s*)[^\r\n]*/gi, "$1***")
+    .replace(/(\b[\w-]*(?:token|password|secret|api[_-]?key)\s*[=:]\s*)[^\s]+/gi, "$1***");
 }

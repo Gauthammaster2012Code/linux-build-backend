@@ -258,7 +258,8 @@ describe("uploadFile", () => {
     const file = path.join(dir, "artifact.bin");
     const data = Buffer.from("x".repeat(25));
     writeFileSync(file, data);
-    const complete = vi.fn(async () => ({ artifactId: "art1" }));
+    const complete = vi.fn(async () => ({ artifactId: "art1", readBackUrl: "https://storage.test/check" }));
+    let stored = data;
     const api = {
       uploadStart: vi.fn(async () => ({ uploadId: "up1", partSizeBytes: 10, partCount: 3 })),
       uploadParts: vi.fn(async (_id: string, nums: number[]) => ({
@@ -269,6 +270,7 @@ describe("uploadFile", () => {
     } as unknown as RunnerApiClient;
     const bodies = new Map<string, number>();
     const fetchImpl = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url) === "https://storage.test/check") return new Response(stored);
       bodies.set(String(url), (init!.body as Uint8Array).byteLength);
       return new Response(null, { status: 200, headers: { ETag: `"etag-${String(url).at(-1)}"` } });
     }) as unknown as typeof fetch;
@@ -282,6 +284,8 @@ describe("uploadFile", () => {
       { partNumber: 2, etag: '"etag-2"' },
       { partNumber: 3, etag: '"etag-3"' },
     ]);
+    stored = Buffer.alloc(data.length, 42);
+    await expect(uploadFile(api, file, { kind: "iso", fileName: "a.iso" }, { fetchImpl })).rejects.toThrow(/SHA-256 mismatch/);
   });
 
   it("stops sibling part uploads and lets them settle before failing", async () => {

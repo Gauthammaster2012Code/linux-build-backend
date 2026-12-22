@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { readFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { STORAGE_FULL_MESSAGE, type ClaimResponse, type EventsRequest, type FinishRequest } from "@linxgen/spec";
@@ -9,10 +9,11 @@ import { overallFailure, runPipeline, type PipelineDeps } from "../src/pipeline"
 import type { uploadFile } from "../src/upload";
 import { LOCK, SPEC } from "./fixtures";
 
-const INSTALLED = "git\t1:2.43.0\ncurl\t8.5.0\nca-certificates\t20240203\nbash\t5.2\n";
+const INSTALLED = "git\t1:2.43.0\tamd64\ncurl\t8.5.0\tamd64\nca-certificates\t20240203\tall\nbash\t5.2\tamd64\n";
 
 function setup(
   opts: {
+    containerOnly?: boolean;
     failBoot?: "bios" | "uefi";
     failBuild?: "iso" | "container";
     cancelOnSeq?: number;
@@ -44,7 +45,7 @@ function setup(
     capabilityExpiresAt: Date.now() + 1e6,
     buildId: "b1",
     attemptId: "att1",
-    spec: SPEC,
+    spec: opts.containerOnly ? { ...SPEC, outputs: ["container"] } : SPEC,
     limits: { buildTimeoutMinutes: 120, maxArtifactBytes: 1e10, maxLogBytes: 1e7 },
   };
   const api = {
@@ -70,7 +71,7 @@ function setup(
       writeFileSync(path.join(out, "iso-packages.tsv"), opts.missingCurl ? INSTALLED.replace(/curl.*\n/, "") : INSTALLED);
       writeFileSync(path.join(out, "linxgen.iso"), "iso");
     }
-    if (joined.includes("container/build.sh")) {
+    if (args.includes(path.join(env.builderDir, "container", "build.sh"))) {
       if (opts.failBuild === "container") return fail(2);
       writeFileSync(path.join(out, "container-packages.tsv"), INSTALLED);
     }
@@ -100,6 +101,13 @@ function setup(
 const stagesOf = (events: EventsRequest[]) => [...new Set(events.map((e) => e.stage).filter(Boolean))];
 
 describe("runPipeline", () => {
+  it("does not install host virtualization tools for a container-only request", async () => {
+    const t = setup({ containerOnly: true });
+    expect(await runPipeline(t.deps)).toMatchObject({ status: "completed" });
+    expect(t.commands.flat().some((arg) => arg.endsWith("host-setup.sh"))).toBe(false);
+    expect(t.commands.flat().some((arg) => arg.endsWith("container-smoke.sh"))).toBe(true);
+  });
+
   it("builds, verifies and uploads every output, then reports success", async () => {
     const t = setup();
     const res = await runPipeline(t.deps);
@@ -117,6 +125,14 @@ describe("runPipeline", () => {
     });
     expect(iso.artifactUploadId).toMatch(/^iso-/);
     expect(iso.manifestUploadId).toMatch(/^manifest-/);
+    expect(iso).toMatchObject({ artifactSha256: "d".repeat(64), manifestSha256: "d".repeat(64) });
+    const file = path.join(t.deps.env.workRoot, "att1", "iso-manifest.json");
+    const manifest = JSON.parse(readFileSync(file, "utf8"));
+    expect(manifest.configuration).toEqual(SPEC);
+    expect(manifest.configSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(manifest.installedPackages).toContainEqual({ name: "git", architecture: "amd64", version: "1:2.43.0" });
+    expect(manifest.installedPackages).toContainEqual({ name: "ca-certificates", architecture: "all", version: "20240203" });
+    expect(manifest.artifact.sha256).toBe("d".repeat(64));
     const container = body.outputs.find((o) => o.output === "container")!;
     expect(container).toMatchObject({ status: "verified", verification: { containerSmoke: "passed" } });
     expect(container.baseImageDigest).toBe(`sha256:${"b".repeat(64)}`);
@@ -125,7 +141,7 @@ describe("runPipeline", () => {
       "sudo",
       "-n",
       "bash",
-      "/builder/build-iso.sh",
+      path.join(t.deps.env.builderDir, "build-iso.sh"),
       path.join(t.deps.env.workRoot, "att1"),
     ]);
   });
@@ -137,6 +153,8 @@ describe("runPipeline", () => {
     const iso = body.outputs.find((o) => o.output === "iso")!;
     expect(iso.status).toBe("failed");
     expect(iso.artifactUploadId).toBeUndefined();
+    expect(iso.artifactSha256).toBeUndefined();
+    expect(iso.manifestSha256).toBe("d".repeat(64));
     expect(iso.verification).toMatchObject({ biosBoot: "passed", uefiBoot: "failed" });
     expect(body.outputs.find((o) => o.output === "container")!.status).toBe("verified");
     expect(body.status).toBe("completed");
@@ -190,6 +208,14 @@ describe("runPipeline setup and failure codes", () => {
     expect(body.status).toBe("failed");
     expect(body.failure?.code).toBe("upload_failed");
     expect(body.outputs.every((o) => o.status === "failed" && o.error?.startsWith("Upload failed"))).toBe(true);
+  });
+
+  it("cannot report verified images when manifest upload fails", async () => {
+    const t = setup({ failUploadKinds: ["manifest"] });
+    await runPipeline(t.deps);
+    const body = t.finish.mock.calls[0]![0];
+    expect(body.failure?.code).toBe("upload_failed");
+    expect(body.outputs.every((o) => o.status === "failed" && o.artifactUploadId && !o.manifestUploadId)).toBe(true);
   });
 
   it("reports storage_full when temporary storage has no room for the outputs", async () => {

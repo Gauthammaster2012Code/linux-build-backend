@@ -34,7 +34,7 @@ trap cleanup EXIT
 args=(-machine q35 -m 3072 -smp 2 -display none -vga std -no-reboot
   -drive "file=$iso,media=cdrom,readonly=on"
   -boot order=d
-  -nic user,model=virtio-net-pci
+  -nic none
   -serial "file:$serial_log"
   -monitor "unix:$monitor,server,nowait")
 if [[ -w /dev/kvm ]]; then
