@@ -16,11 +16,11 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@convex-dev/better-auth": "0.12.5",
+    "@convex-dev/better-auth": "0.13.1",
     "@linxgen/spec": "workspace:*",
     "aws4fetch": "^1.0.20",
-    "better-auth": "~1.6.33",
-    "convex": "1.47.0",
+    "better-auth": "~1.7.31",
+    "convex": "1.52.0",
     "jose": "^6.2.13",
     "zod": "^4.1.12"
   },
@@ -29,7 +29,7 @@
     "@types/node": "^24.10.1",
     "convex-test": "0.0.62",
     "typescript": "^5.9.3",
-    "vite": "8.3.4",
+    "vite": "8.3.7",
     "vitest": "^4.0.15"
   }
 }
