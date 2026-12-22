@@ -234,7 +234,11 @@ http.route({
       actualSizeBytes: head?.sizeBytes ?? -1,
     });
     if (!result.ok) {
-      if (result.error === "size_mismatch") await storage.deleteObject(upload.storageKey);
+      if (result.error === "size_mismatch") {
+        await storage.deleteObject(upload.storageKey);
+        // The bad object is gone, so free its reserved space now. If the delete throws, maintenance retries it.
+        await ctx.runMutation(internal.maintenance.markUploadAborted, { uploadId: upload._id });
+      }
       throw new HttpError(result.status, result.error);
     }
     return receipt(result.artifactId);

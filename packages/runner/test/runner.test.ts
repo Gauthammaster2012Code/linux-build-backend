@@ -288,6 +288,32 @@ describe("uploadFile", () => {
     await expect(uploadFile(api, file, { kind: "iso", fileName: "a.iso" }, { fetchImpl })).rejects.toThrow(/SHA-256 mismatch/);
   });
 
+  it("retries an interrupted readback with a fresh URL, then gives up without leaking it", async () => {
+    const file = path.join(tmp(), "log.txt");
+    const data = Buffer.from("log line");
+    writeFileSync(file, data);
+    let calls = 0;
+    const api = {
+      uploadStart: vi.fn(async () => ({ uploadId: "up1", partSizeBytes: 100, partCount: 1 })),
+      uploadParts: vi.fn(async () => ({ urls: [{ partNumber: 1, url: "https://storage.test/part/1" }], expiresAt: 0 })),
+      uploadComplete: vi.fn(async () => ({ artifactId: "art1", readBackUrl: `https://storage.test/check?signature=${++calls}` })),
+    } as unknown as RunnerApiClient;
+    let failures = 2;
+    const read: string[] = [];
+    const fetchImpl = vi.fn(async (url: string | URL | Request) => {
+      if (!String(url).includes("/check")) return new Response(null, { status: 200, headers: { ETag: '"e"' } });
+      read.push(String(url));
+      if (failures-- > 0) throw new Error(`reset ${String(url)}`);
+      return new Response(data);
+    }) as unknown as typeof fetch;
+    const send = () => uploadFile(api, file, { kind: "log", fileName: "build.log" }, { fetchImpl, wait: async () => undefined });
+
+    await expect(send()).resolves.toMatchObject({ uploadId: "up1" });
+    expect(new Set(read).size).toBe(3);
+    failures = 3;
+    await expect(send()).rejects.toThrow(/^Stored artifact readback failed\. [^?]*$/);
+  });
+
   it("stops sibling part uploads and lets them settle before failing", async () => {
     const dir = tmp();
     const file = path.join(dir, "artifact.bin");

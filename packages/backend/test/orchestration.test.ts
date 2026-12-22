@@ -5,6 +5,7 @@ import { resolveSpecDefaults, type BuildSpec, type FinishRequest } from "@linxge
 import betterAuthTest from "@convex-dev/better-auth/test";
 import { api, components, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
+import { sha256Hex } from "../convex/lib/crypto";
 import { issueInvitation } from "../convex/lib/invites";
 import schema from "../convex/schema";
 import { modules } from "../convex/test.setup";
@@ -1316,5 +1317,50 @@ describe("v3 lifecycle", () => {
         installedPackageCount: 1, requestedPackages: defect === "missing package" ? [] : [{ name: "git", version: "1" }] }]) });
     expect(result).toMatchObject({ buildStatus: "failed" });
     expect((await as.query(api.builds.get, { buildId })).artifacts.find(a => a.kind === "iso")?.verified).toBe(false);
+  });
+});
+
+describe("runner upload endpoint", () => {
+  it("frees the reservation of a wrong-size upload so the runner can try again", async () => {
+    const t = newTest();
+    const { as } = await addMember(t, 1);
+    for (const [k, v] of Object.entries({
+      STORAGE_S3_ENDPOINT: "https://s3.us-west-004.backblazeb2.com",
+      STORAGE_ACCESS_KEY_ID: "k",
+      STORAGE_SECRET_ACCESS_KEY: "s",
+      STORAGE_BUCKET: "b",
+    })) vi.stubEnv(k, v);
+    const buildId = await submitAccepted(t, as);
+    await t.mutation(internal.orchestrator.tick, {});
+    const attemptId = (await t.run((ctx) => ctx.db.get(buildId)))!.currentAttemptId!;
+    const token = `${attemptId}.${"x".repeat(43)}`;
+    const capabilityHash = await sha256Hex(token);
+    await t.mutation(internal.runner.claimAttempt, { attemptId, runId: "1", runAttempt: 1, workflowSha: "a".repeat(40), capabilityHash });
+    const file = {
+      attemptId, capabilityHash, kind: "iso" as const, fileName: "a.iso", sizeBytes: 100, sha256: "f".repeat(64),
+      contentType: "application/x-iso9660-image", storageKey: "k/a.iso", storageUploadId: "up", partSizeBytes: 100, partCount: 1,
+    };
+    const first = await t.mutation(internal.runner.recordUploadStart, file);
+    if (!first.ok) throw new Error("upload start failed");
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      if (req.method === "HEAD") return new Response(null, { headers: { "content-length": "7" } });
+      return new Response("<Result/>");
+    }));
+    try {
+      const res = await t.fetch("/runner/uploads/complete", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ uploadId: first.uploadId, parts: [{ partNumber: 1, etag: '"e"' }] }),
+      });
+      expect(res.status).toBe(422);
+      expect(await res.json()).toMatchObject({ error: "size_mismatch" });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    const again = await t.mutation(internal.runner.recordUploadStart, file);
+    if (!again.ok) throw new Error(again.error);
+    expect(again.duplicateOf).toBeUndefined();
+    expect(again.uploadId).not.toBe(first.uploadId);
   });
 });

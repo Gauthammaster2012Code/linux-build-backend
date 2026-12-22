@@ -69,6 +69,34 @@ async function putPart(
   throw lastError instanceof Error ? lastError : new Error("part upload failed");
 }
 
+const READBACK_ATTEMPTS = 3;
+
+/** Streams the stored object and hashes it. Returns null when the transfer failed, so the caller can try again. */
+async function readBack(fetchImpl: typeof fetch, url: string, size: number, signal: AbortSignal) {
+  const hash = createHash("sha256");
+  let bytes = 0;
+  try {
+    const response = await fetchImpl(url, { redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(30 * 60_000)]) });
+    if (!response.ok || !response.body) return null;
+    const reader = response.body.getReader();
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      hash.update(value);
+      if (bytes > size) {
+        await reader.cancel();
+        break;
+      }
+    }
+  } catch {
+    // Fetch errors can contain the signed URL, so they are not passed on.
+    signal.throwIfAborted();
+    return null;
+  }
+  return { bytes, sha256: hash.digest("hex") };
+}
+
 /**
  * Uploads a file through backend-issued multipart URLs. Part URLs are requested in batches and
  * re-requested on failure so expired signatures do not fail long uploads.
@@ -141,30 +169,20 @@ export async function uploadFile(
     await handle.close();
   }
   const parts = [...etags.entries()].sort(([a], [b]) => a - b).map(([partNumber, etag]) => ({ partNumber, etag }));
-  const { readBackUrl } = await api.uploadComplete(uploadId, parts);
   // A multipart ETag and Content-Length alone cannot establish byte equality.
-  const hash = createHash("sha256");
-  let bytes = 0;
-  try {
-    const response = await fetchImpl(readBackUrl, {
-      redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(30 * 60_000)]),
-    });
-    if (!response.ok || !response.body) throw new Error("Missing upload");
-    const reader = response.body.getReader();
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      bytes += value.byteLength;
-      if (bytes > size) {
-        await reader.cancel();
-        throw new Error("Excess bytes");
-      }
-      hash.update(value);
+  for (let attempt = 1; ; attempt++) {
+    signal.throwIfAborted();
+    // Repeating the call for a completed upload returns the same artifact with a fresh URL.
+    const { readBackUrl } = await api.uploadComplete(uploadId, parts);
+    const stored = await readBack(fetchImpl, readBackUrl, size, signal);
+    if (stored) {
+      if (stored.bytes !== size || stored.sha256 !== sha256) throw new Error("Stored artifact size or SHA-256 mismatch.");
+      break;
     }
-  } catch {
-    // Fetch errors can contain the signed URL.
-    throw new Error("Stored artifact readback failed. Check object storage availability and retry.");
+    if (attempt === READBACK_ATTEMPTS) {
+      throw new Error("Stored artifact readback failed. Check object storage availability and retry.");
+    }
+    await wait(attempt * 2000);
   }
-  if (bytes !== size || hash.digest("hex") !== sha256) throw new Error("Stored artifact size or SHA-256 mismatch.");
   return { uploadId, sizeBytes: size, sha256 };
 }

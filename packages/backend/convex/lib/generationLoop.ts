@@ -1,4 +1,5 @@
 import {
+  PACKAGE_NAME_PATTERN,
   buildRepairMessage,
   buildSystemPrompt,
   buildUserMessage,
@@ -46,6 +47,21 @@ export interface GenerationDeps {
 const EXCERPT_CHARS = 8000;
 
 /**
+ * Names from "packages: git, curl and vim" lines. An entry with several words is prose ("a desktop with vim"), so it
+ * is left to the model instead of turning each word into a required package.
+ */
+export function explicitPackages(prompt: string): Set<string> {
+  const names = new Set<string>();
+  for (const match of prompt.matchAll(/^[^\S\n]*packages?[^\S\n]*:([^\n]+)/gim)) {
+    for (const entry of match[1]!.split(/,|;|\sand\s/)) {
+      const name = entry.trim().replace(/^and\s+/, "").replace(/\.+$/, "");
+      if (PACKAGE_NAME_PATTERN.test(name)) names.add(name);
+    }
+  }
+  return names;
+}
+
+/**
  * Turns a prompt into an accepted spec with a bounded number of model calls. Malformed output and unknown
  * package names are retried with feedback; capability violations end the request without substitution.
  */
@@ -56,10 +72,7 @@ export async function runGenerationLoop(deps: GenerationDeps): Promise<Generatio
     { role: "user", content: buildUserMessage(deps.prompt) },
   ];
   // Include explicit package lists in the contract even on the first model response.
-  const required = new Set<string>();
-  for (const match of deps.prompt.matchAll(/^\s*packages?\s*:\s*([^\n]+)/gim)) {
-    for (const name of match[1]!.split(/[,\s]+/)) if (/^[a-z0-9][a-z0-9+.-]+$/.test(name) && name !== "and") required.add(name);
-  }
+  const required = explicitPackages(deps.prompt);
   let lastMissing: { distroLabel: string; names: string[] } | null = null;
 
   for (let attempt = 1; attempt <= deps.maxAttempts; attempt++) {

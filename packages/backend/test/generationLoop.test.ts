@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { runGenerationLoop } from "../convex/lib/generationLoop";
+import { explicitPackages, runGenerationLoop } from "../convex/lib/generationLoop";
 import { ProviderError } from "../convex/lib/providers";
 import { ResolverUnavailableError } from "../convex/lib/packages";
 
@@ -80,4 +80,22 @@ describe("runGenerationLoop", () => {
 it("rejects an omitted explicit package instead of silently changing the request", async () => {
   const r = await runGenerationLoop({ prompt: "Packages: git, curl", maxAttempts: 3, callModel: async () => ({ text: good }), resolvePackages: resolveAll });
   expect(r).toMatchObject({ kind: "unsupported", reasons: [{ requirement: "Package curl" }] });
+});
+
+it.each([
+  ["Packages: git, curl and vim.", ["git", "curl", "vim"]],
+  ["packages: git, curl, and vim", ["git", "curl", "vim"]],
+  ["A server.\n  Package: nginx", ["nginx"]],
+  ["Packages: a minimal Debian desktop with vim", []],
+  ["Packages: git, something to edit photos", ["git"]],
+  ["Packages:\nfirefox please", []],
+])("reads package names but not prose from %j", (prompt, names) => {
+  expect([...explicitPackages(prompt)]).toEqual(names);
+});
+
+it("accepts a request that describes its packages in a sentence", async () => {
+  const r = await runGenerationLoop({
+    prompt: "Packages: a minimal desktop with git", maxAttempts: 1, callModel: async () => ({ text: good }), resolvePackages: resolveAll,
+  });
+  expect(r.kind).toBe("accepted");
 });
