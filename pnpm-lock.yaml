@@ -173,7 +173,7 @@ importers:
     dependencies:
       '@convex-dev/better-auth':
         specifier: 0.13.1
-        version: 0.13.1(@standard-schema/spec@1.1.0)(better-auth@1.7.31(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(vitest@4.1.12(@edge-runtime/vm@5.0.0)(@types/node@24.19.2)(vite@8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0))))(convex@1.52.0(react@19.3.1))(prettier@3.9.10)(react@19.3.1)(typescript@5.9.3)
+        version: 0.13.1(@standard-schema/spec@1.1.0)(better-auth@1.7.31(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(vitest@4.1.12(@edge-runtime/vm@5.0.0)(@types/node@24.19.2)(vite@8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0)(yaml@2.9.1))))(convex@1.52.0(react@19.3.1))(prettier@3.9.10)(react@19.3.1)(typescript@5.9.3)
       '@linxgen/spec':
         specifier: workspace:*
         version: link:../spec
@@ -182,7 +182,7 @@ importers:
         version: 1.0.20
       better-auth:
         specifier: ~1.7.31
-        version: 1.7.31(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(vitest@4.1.12(@edge-runtime/vm@5.0.0)(@types/node@24.19.2)(vite@8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0)))
+        version: 1.7.31(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(vitest@4.1.12(@edge-runtime/vm@5.0.0)(@types/node@24.19.2)(vite@8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0)(yaml@2.9.1)))
       convex:
         specifier: 1.52.0
         version: 1.52.0(react@19.3.1)
@@ -207,10 +207,10 @@ importers:
         version: 5.9.3
       vite:
         specifier: 8.3.7
-        version: 8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0)
+        version: 8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0)(yaml@2.9.1)
       vitest:
         specifier: ^4.0.15
-        version: 4.1.12(@edge-runtime/vm@5.0.0)(@types/node@24.19.2)(vite@8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0))
+        version: 4.1.12(@edge-runtime/vm@5.0.0)(@types/node@24.19.2)(vite@8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0)(yaml@2.9.1))
 
   packages/runner:
     dependencies:
@@ -232,10 +232,13 @@ importers:
         version: 5.9.3
       vitest:
         specifier: ^4.0.15
-        version: 4.1.12(@edge-runtime/vm@5.0.0)(@types/node@24.19.2)(vite@8.3.7(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0))
+        version: 4.1.12(@edge-runtime/vm@5.0.0)(@types/node@24.19.2)(vite@8.3.7(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))
 
   packages/spec:
     dependencies:
+      yaml:
+        specifier: ^2.9.1
+        version: 2.9.1
       zod:
         specifier: ^4.1.12
         version: 4.6.7
@@ -245,7 +248,7 @@ importers:
         version: 5.9.3
       vitest:
         specifier: ^4.0.15
-        version: 4.1.12(@edge-runtime/vm@5.0.0)(@types/node@24.19.2)(vite@8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0))
+        version: 4.1.12(@edge-runtime/vm@5.0.0)(@types/node@24.19.2)(vite@8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0)(yaml@2.9.1))
 
 packages:
 
@@ -1304,6 +1307,11 @@ packages:
       utf-8-validate:
         optional: true
 
+  yaml@2.9.1:
+    resolution: {integrity: sha512-3NxN8+78OdzbT7C/WjGsyfPAtJaN3FNDsWxv7Y7mcDsT/oOmgW8BpyQQFFBnvZE3j9Y2Sdz1ULFLezL7Eb2yFw==}
+    engines: {node: '>= 14.6'}
+    hasBin: true
+
   zod@4.6.7:
     resolution: {integrity: sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==}
 
@@ -1359,10 +1367,10 @@ snapshots:
 
   '@better-fetch/fetch@1.3.3': {}
 
-  '@convex-dev/better-auth@0.13.1(@standard-schema/spec@1.1.0)(better-auth@1.7.31(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(vitest@4.1.12(@edge-runtime/vm@5.0.0)(@types/node@24.19.2)(vite@8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0))))(convex@1.52.0(react@19.3.1))(prettier@3.9.10)(react@19.3.1)(typescript@5.9.3)':
+  '@convex-dev/better-auth@0.13.1(@standard-schema/spec@1.1.0)(better-auth@1.7.31(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(vitest@4.1.12(@edge-runtime/vm@5.0.0)(@types/node@24.19.2)(vite@8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0)(yaml@2.9.1))))(convex@1.52.0(react@19.3.1))(prettier@3.9.10)(react@19.3.1)(typescript@5.9.3)':
     dependencies:
       '@better-fetch/fetch': 1.3.3
-      better-auth: 1.7.31(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(vitest@4.1.12(@edge-runtime/vm@5.0.0)(@types/node@24.19.2)(vite@8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0)))
+      better-auth: 1.7.31(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(vitest@4.1.12(@edge-runtime/vm@5.0.0)(@types/node@24.19.2)(vite@8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0)(yaml@2.9.1)))
       common-tags: 1.8.2
       convex: 1.52.0(react@19.3.1)
       convex-helpers: 0.1.140(@standard-schema/spec@1.1.0)(convex@1.52.0(react@19.3.1))(prettier@3.9.10)(react@19.3.1)(typescript@5.9.3)(zod@4.6.7)
@@ -1653,21 +1661,21 @@ snapshots:
       chai: 6.3.0
       tinyrainbow: 3.2.0
 
-  '@vitest/mocker@4.1.12(vite@8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0))':
+  '@vitest/mocker@4.1.12(vite@8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0)(yaml@2.9.1))':
     dependencies:
       '@vitest/spy': 4.1.12
       estree-walker: 3.0.3
       magic-string: 0.30.21
     optionalDependencies:
-      vite: 8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0)
+      vite: 8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0)(yaml@2.9.1)
 
-  '@vitest/mocker@4.1.12(vite@8.3.7(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0))':
+  '@vitest/mocker@4.1.12(vite@8.3.7(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))':
     dependencies:
       '@vitest/spy': 4.1.12
       estree-walker: 3.0.3
       magic-string: 0.30.21
     optionalDependencies:
-      vite: 8.3.7(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)
+      vite: 8.3.7(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)
 
   '@vitest/pretty-format@4.1.12':
     dependencies:
@@ -1697,7 +1705,7 @@ snapshots:
 
   aws4fetch@1.0.20: {}
 
-  better-auth@1.7.31(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(vitest@4.1.12(@edge-runtime/vm@5.0.0)(@types/node@24.19.2)(vite@8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0))):
+  better-auth@1.7.31(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(vitest@4.1.12(@edge-runtime/vm@5.0.0)(@types/node@24.19.2)(vite@8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0)(yaml@2.9.1))):
     dependencies:
       '@better-auth/core': 1.7.31(@better-auth/utils@0.5.3)(@better-fetch/fetch@1.3.3)(better-call@1.4.6(zod@4.6.7))(jose@6.2.13)(kysely@0.29.7)(nanostores@1.5.5)
       '@better-auth/drizzle-adapter': 1.7.31(@better-auth/core@1.7.31(@better-auth/utils@0.5.3)(@better-fetch/fetch@1.3.3)(better-call@1.4.6(zod@4.6.7))(jose@6.2.13)(kysely@0.29.7)(nanostores@1.5.5))(@better-auth/utils@0.5.3)
@@ -1719,7 +1727,7 @@ snapshots:
     optionalDependencies:
       react: 19.3.1
       react-dom: 19.3.1(react@19.3.1)
-      vitest: 4.1.12(@edge-runtime/vm@5.0.0)(@types/node@24.19.2)(vite@8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0))
+      vitest: 4.1.12(@edge-runtime/vm@5.0.0)(@types/node@24.19.2)(vite@8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0)(yaml@2.9.1))
     transitivePeerDependencies:
       - '@opentelemetry/api'
 
@@ -1991,7 +1999,7 @@ snapshots:
 
   undici-types@7.24.6: {}
 
-  vite@8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0):
+  vite@8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0)(yaml@2.9.1):
     dependencies:
       lightningcss: 1.33.0
       picomatch: 4.0.7
@@ -2003,8 +2011,9 @@ snapshots:
       esbuild: 0.27.0
       fsevents: 2.3.3
       jiti: 2.7.0
+      yaml: 2.9.1
 
-  vite@8.3.7(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0):
+  vite@8.3.7(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1):
     dependencies:
       lightningcss: 1.33.0
       picomatch: 4.0.7
@@ -2016,11 +2025,12 @@ snapshots:
       esbuild: 0.28.2
       fsevents: 2.3.3
       jiti: 2.7.0
+      yaml: 2.9.1
 
-  vitest@4.1.12(@edge-runtime/vm@5.0.0)(@types/node@24.19.2)(vite@8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0)):
+  vitest@4.1.12(@edge-runtime/vm@5.0.0)(@types/node@24.19.2)(vite@8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0)(yaml@2.9.1)):
     dependencies:
       '@vitest/expect': 4.1.12
-      '@vitest/mocker': 4.1.12(vite@8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0))
+      '@vitest/mocker': 4.1.12(vite@8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0)(yaml@2.9.1))
       '@vitest/pretty-format': 4.1.12
       '@vitest/runner': 4.1.12
       '@vitest/snapshot': 4.1.12
@@ -2037,7 +2047,7 @@ snapshots:
       tinyexec: 1.3.1
       tinyglobby: 0.2.17
       tinyrainbow: 3.2.0
-      vite: 8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0)
+      vite: 8.3.7(@types/node@24.19.2)(esbuild@0.27.0)(jiti@2.7.0)(yaml@2.9.1)
       why-is-node-running: 2.3.0
     optionalDependencies:
       '@edge-runtime/vm': 5.0.0
@@ -2045,10 +2055,10 @@ snapshots:
     transitivePeerDependencies:
       - msw
 
-  vitest@4.1.12(@edge-runtime/vm@5.0.0)(@types/node@24.19.2)(vite@8.3.7(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)):
+  vitest@4.1.12(@edge-runtime/vm@5.0.0)(@types/node@24.19.2)(vite@8.3.7(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)):
     dependencies:
       '@vitest/expect': 4.1.12
-      '@vitest/mocker': 4.1.12(vite@8.3.7(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0))
+      '@vitest/mocker': 4.1.12(vite@8.3.7(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))
       '@vitest/pretty-format': 4.1.12
       '@vitest/runner': 4.1.12
       '@vitest/snapshot': 4.1.12
@@ -2065,7 +2075,7 @@ snapshots:
       tinyexec: 1.3.1
       tinyglobby: 0.2.17
       tinyrainbow: 3.2.0
-      vite: 8.3.7(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)
+      vite: 8.3.7(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1)
       why-is-node-running: 2.3.0
     optionalDependencies:
       '@edge-runtime/vm': 5.0.0
@@ -2079,5 +2089,7 @@ snapshots:
       stackback: 0.0.2
 
   ws@8.23.1: {}
+
+  yaml@2.9.1: {}
 
   zod@4.6.7: {}
