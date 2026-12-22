@@ -75,6 +75,9 @@ install -D -m 0755 /dev/stdin config/hooks/normal/9000-linxgen.hook.chroot <<'HO
 #!/bin/sh
 set -e
 /usr/local/lib/linxgen/configure.sh /etc/linxgen/build.env
+# Record the signed repository releases now. live-build deletes the package lists before it finishes.
+mkdir -p /usr/share/linxgen
+sha256sum /var/lib/apt/lists/*InRelease >/usr/share/linxgen/releases.tsv
 systemctl enable linxgen-boot-ok.service
 if [ "$(cat /etc/linxgen/profile)" = xfce ]; then
   systemctl set-default graphical.target
@@ -87,10 +90,8 @@ log "running live-build"
 start=$SECONDS
 lb build 2>&1
 printf 'liveBuildSeconds\t%s\n' "$((SECONDS-start))" >>"$work/out/iso-timings.tsv"
-# live-build may already have removed the signed repository lists.
-if compgen -G "$lb_dir/chroot/var/lib/apt/lists/*InRelease" >/dev/null; then
-  sha256sum "$lb_dir"/chroot/var/lib/apt/lists/*InRelease >"$work/out/iso-releases.tsv"
-fi
+[[ -s $lb_dir/chroot/usr/share/linxgen/releases.tsv ]] || die "live-build recorded no signed repository releases"
+cp "$lb_dir/chroot/usr/share/linxgen/releases.tsv" "$work/out/iso-releases.tsv"
 
 iso=$(find "$lb_dir" -maxdepth 1 -name 'linxgen-*.iso' -print -quit)
 [[ -n $iso ]] || die "live-build did not produce an ISO"
