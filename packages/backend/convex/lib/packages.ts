@@ -15,20 +15,75 @@ export class ResolverUnavailableError extends Error {}
 
 type FetchLike = typeof fetch;
 
+/** Suites the builder installs from. Keep in step with builder/sources/debian.sources. */
+function debianSuites(codename: string): string[] {
+  return [codename, `${codename}-updates`, `${codename}-security`];
+}
+
+/** dpkg's character order: "~" sorts before the end of the string, then letters, then everything else. */
+function debianCharOrder(char: string | undefined): number {
+  if (char === undefined) return 0;
+  if (char === "~") return -1;
+  return /[A-Za-z]/.test(char) ? char.charCodeAt(0) : char.charCodeAt(0) + 256;
+}
+
+function compareDebianPart(a: string, b: string): number {
+  // Alternates non-digit and digit runs, starting with a (possibly empty) non-digit run.
+  const left = a.split(/(\d+)/);
+  const right = b.split(/(\d+)/);
+  for (let i = 0; i < Math.max(left.length, right.length); i++) {
+    const x = left[i] ?? "";
+    const y = right[i] ?? "";
+    if (i % 2 === 1) {
+      // Compared as text because a digit run can exceed the safe integer range.
+      const m = x.replace(/^0+/, "");
+      const n = y.replace(/^0+/, "");
+      if (m.length !== n.length) return m.length - n.length;
+      if (m !== n) return m < n ? -1 : 1;
+      continue;
+    }
+    for (let j = 0; j < Math.max(x.length, y.length); j++) {
+      const diff = debianCharOrder(x[j]) - debianCharOrder(y[j]);
+      if (diff) return diff;
+    }
+  }
+  return 0;
+}
+
+/** Orders two Debian package versions as dpkg does. Negative means `a` is older. */
+export function compareDebianVersions(a: string, b: string): number {
+  const parse = (version: string) => {
+    const colon = version.indexOf(":");
+    const rest = version.slice(colon + 1);
+    const dash = rest.lastIndexOf("-");
+    return {
+      epoch: colon < 0 ? "0" : version.slice(0, colon),
+      upstream: dash < 0 ? rest : rest.slice(0, dash),
+      revision: dash < 0 ? "" : rest.slice(dash + 1),
+    };
+  };
+  const x = parse(a);
+  const y = parse(b);
+  return compareDebianPart(x.epoch, y.epoch) || compareDebianPart(x.upstream, y.upstream) || compareDebianPart(x.revision, y.revision);
+}
+
 /**
- * Parses `madison.php?text=on` output. Only binary packages from the requested suite's main component
- * that are built for amd64 or are architecture-independent count as found.
+ * Parses `madison.php?text=on` output. Only binary packages from the main component of the release's own,
+ * updates and security suites that are built for amd64 or are architecture-independent count as found.
+ * The newest version wins, which is the one apt would install.
  */
 export function parseMadison(text: string, codename: string): Map<string, ResolvedPackage> {
+  const suites = new Set(debianSuites(codename).flatMap((suite) => [suite, `${suite}/main`]));
   const out = new Map<string, ResolvedPackage>();
   for (const line of text.split("\n")) {
     const cols = line.split("|").map((c) => c.trim());
     if (cols.length < 4) continue;
     const [name, version, suite, archList] = cols as [string, string, string, string];
-    if (suite !== codename && suite !== `${codename}/main`) continue;
+    if (!suites.has(suite)) continue;
     const archs = archList.split(",").map((a) => a.trim());
     if (!archs.includes("amd64") && !archs.includes("all")) continue;
-    if (!out.has(name)) out.set(name, { name, version, component: "main" });
+    const known = out.get(name);
+    if (!known || compareDebianVersions(version, known.version) > 0) out.set(name, { name, version, component: "main" });
   }
   return out;
 }
@@ -70,7 +125,7 @@ async function resolveDebian(names: string[], codename: string, fetchImpl: Fetch
   const found = new Map<string, ResolvedPackage>();
   for (let i = 0; i < names.length; i += 40) {
     const batch = names.slice(i, i + 40);
-    const url = `https://qa.debian.org/madison.php?package=${encodeURIComponent(batch.join(" "))}&table=debian&s=${codename}&text=on`;
+    const url = `https://qa.debian.org/madison.php?package=${encodeURIComponent(batch.join(" "))}&table=debian&s=${debianSuites(codename).join(",")}&text=on`;
     const text = await fetchText(fetchImpl, url);
     if (text.split("\n").some(line => line.trim() && (line.split("|").length !== 4 || line.split("|").some(field => !field.trim())))) {
       throw new ResolverUnavailableError("Unexpected Debian archive response");

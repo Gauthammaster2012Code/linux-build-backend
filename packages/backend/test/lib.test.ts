@@ -5,7 +5,7 @@ import { checkRunnerClaims, verifyRunnerOidcToken, type RunnerTrust } from "../c
 import { pkcs1ToPkcs8Pem, createAppJwt } from "../convex/lib/github";
 import { completeOrRecoverUpload, ObjectStorage, StorageError, storageKeyFor } from "../convex/lib/objectStorage";
 import { chatJson, ProviderError } from "../convex/lib/providers";
-import { parseMadison, pickLaunchpadEntry, resolvePackagesInArchive, ResolverUnavailableError } from "../convex/lib/packages";
+import { compareDebianVersions, parseMadison, pickLaunchpadEntry, resolvePackagesInArchive, ResolverUnavailableError } from "../convex/lib/packages";
 import { pickBuildsToStart } from "../convex/lib/scheduling";
 import { decideUnclaimed } from "../convex/orchestrator";
 import { ConfigError, deriveB2Region, runnerTrustConfig, storageConfig, TIMING } from "../convex/lib/config";
@@ -310,6 +310,45 @@ describe("AI providers", () => {
 });
 
 describe("package archive parsing", () => {
+  it("orders Debian versions the way dpkg does", () => {
+    const ascending = [
+      ["1.0~rc1", "1.0"], ["1.0", "1.0-1"], ["1.9", "1.10"], ["9.0", "1:1.0"], ["1.0a", "1.0+"], ["1.0-1~deb13u1", "1.0-1"],
+      ["5.2.37-2", "5.2.37-2+b10"], ["3.5.9-1~deb13u1", "3.5.10-1~deb13u1"], ["153.5.1esr-1~deb13u1", "153.9.0esr-1~deb13u1"],
+      ["1.0-2-1", "1.0-10-1"], ["2.0~~", "2.0~"], ["1.99999999999999999998", "1.99999999999999999999"],
+    ] as const;
+    for (const [lower, higher] of ascending) {
+      expect(compareDebianVersions(lower, higher), `${lower} < ${higher}`).toBeLessThan(0);
+      expect(compareDebianVersions(higher, lower), `${higher} > ${lower}`).toBeGreaterThan(0);
+    }
+    for (const [a, b] of [["1.0", "0:1.0"], ["1.0", "1.0-0"], ["1.01", "1.1"], ["1.0-1", "1.0-1"]] as const) {
+      expect(compareDebianVersions(a, b), `${a} = ${b}`).toBe(0);
+    }
+  });
+
+  it("uses the newest version from every Debian suite the builder installs from", async () => {
+    const lines = [
+      "   openssl | 3.5.9-1~deb13u1  | trixie          | source, amd64, arm64",
+      "   openssl | 3.5.10-1~deb13u1 | trixie-security | source, amd64, arm64",
+      "    tzdata | 2026f-0+deb13u1  | trixie-updates  | source, all",
+      "    tzdata | 2026b-0+deb13u1  | trixie          | source, all",
+      "      curl | 8.14.1-2+deb13u7 | trixie          | source, amd64",
+      "      curl | 8.14.1-2+deb13u6 | trixie-security | source, amd64",
+      "       git | 9.9-1            | trixie-security | source, arm64",
+      "       git | 2.47.3-0+deb13u1 | trixie          | source, amd64",
+      "       git | 9.9-2            | trixie-backports | source, amd64",
+    ];
+    let requested = "";
+    const result = await resolvePackagesInArchive({ family: "debian", release: "13" }, ["openssl", "tzdata", "curl", "git"], async input => {
+      requested = new URL(String(input)).searchParams.get("s") ?? "";
+      return new Response(lines.join("\n"));
+    });
+    expect(requested.split(",").sort()).toEqual(["trixie", "trixie-security", "trixie-updates"]);
+    expect(result.missing).toEqual([]);
+    expect(Object.fromEntries(result.found.map(p => [p.name, p.version]))).toEqual({
+      openssl: "3.5.10-1~deb13u1", tzdata: "2026f-0+deb13u1", curl: "8.14.1-2+deb13u7", git: "2.47.3-0+deb13u1",
+    });
+  });
+
   it("parses madison output for the requested suite only", () => {
     const text = [
       "       git | 1:2.39.5-0+deb12u2 | bookworm         | source, amd64, arm64",
