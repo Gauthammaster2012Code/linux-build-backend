@@ -1,6 +1,6 @@
 import { createClient, type GenericCtx } from "@convex-dev/better-auth";
 import { convex } from "@convex-dev/better-auth/plugins";
-import { APIError, createAuthMiddleware, getIp } from "better-auth/api";
+import { APIError, createAuthMiddleware, getIP } from "better-auth/api";
 import { betterAuth } from "better-auth/minimal";
 import type { GenericActionCtx } from "convex/server";
 import { components, internal } from "./_generated/api";
@@ -55,7 +55,7 @@ function bodyString(body: unknown, key: string): string {
  * so that case gets a looser limit; the per-email sign-in limit still applies.
  */
 function perIp(window: number, max: number, sharedMax: number) {
-  return (request: Request) => (getIp(request, {}) ? { window, max } : { window, max: sharedMax });
+  return (request: Request) => (getIP(request, {}) ? { window, max } : { window, max: sharedMax });
 }
 
 /** Email and password only. Sign-up needs an invite code; membership is activated separately by profiles.acceptInvitation. */
