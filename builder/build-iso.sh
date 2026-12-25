@@ -21,10 +21,16 @@ validate_package_list "$work/packages.iso.list"
 mkdir -p "$work/out"
 
 require_cmd docker
+attempt=$(read_env_value ATTEMPT_ID "$env_file")
+[[ $attempt =~ ^[A-Za-z0-9]{1,64}$ ]] || die "invalid attempt id"
+start=$SECONDS
+docker run --rm --platform linux/amd64 --name "linxgen-preflight-$attempt" \
+  -v "$here:/builder:ro" -v "$work:/work:ro" "$image" bash /builder/verify/iso-packages.sh
+printf 'resolveSeconds\t%s\n' "$((SECONDS - start))" >"$work/out/iso-timings.tsv"
 log "building $family ISO in $image"
 # Privileged is required for debootstrap/live-build mounts and loop devices inside the chroot builder.
-docker run --rm --privileged \
-  --name "linxgen-iso-$(read_env_value ATTEMPT_ID "$env_file")" \
+docker run --rm --platform linux/amd64 --privileged \
+  --name "linxgen-iso-$attempt" \
   -e DEBIAN_FRONTEND=noninteractive \
   -v "$here:/builder:ro" \
   -v "$work:/work" \

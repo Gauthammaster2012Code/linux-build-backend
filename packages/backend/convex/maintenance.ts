@@ -30,6 +30,8 @@ export const cleanupCandidates = internalQuery({
     const expired: { artifactId: Id<"artifacts">; storageKey: string }[] = [];
     let held = 0;
     for (const a of due) {
+      const attempt = await ctx.db.get(a.attemptId);
+      if (attempt && !TERMINAL_ATTEMPT_STATUSES.includes(attempt.status)) continue;
       if (await heldBySave(ctx, a, now)) held++;
       else expired.push({ artifactId: a._id, storageKey: a.storageKey });
     }

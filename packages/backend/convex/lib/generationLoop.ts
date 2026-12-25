@@ -1,4 +1,5 @@
 import {
+  PACKAGE_NAME_PATTERN,
   buildRepairMessage,
   buildSystemPrompt,
   buildUserMessage,
@@ -10,7 +11,7 @@ import {
   type UnsupportedRequirement,
 } from "@linxgen/spec";
 import { ProviderError, type ChatMessage, type ChatResult } from "./providers";
-import { ResolverUnavailableError, type PackageResolution, type ResolvedPackage } from "./packages";
+import { packageHint, ResolverUnavailableError, type PackageResolution, type ResolvedPackage } from "./packages";
 
 export interface GenerationAttemptRecord {
   attempt: number;
@@ -46,6 +47,21 @@ export interface GenerationDeps {
 const EXCERPT_CHARS = 8000;
 
 /**
+ * Names from "packages: git, curl and vim" lines. An entry with several words is prose ("a desktop with vim"), so it
+ * is left to the model instead of turning each word into a required package.
+ */
+export function explicitPackages(prompt: string): Set<string> {
+  const names = new Set<string>();
+  for (const match of prompt.matchAll(/^[^\S\n]*packages?[^\S\n]*:([^\n]+)/gim)) {
+    for (const entry of match[1]!.split(/,|;|\sand\s/)) {
+      const name = entry.trim().replace(/^and\s+/, "").replace(/\.+$/, "");
+      if (PACKAGE_NAME_PATTERN.test(name)) names.add(name);
+    }
+  }
+  return names;
+}
+
+/**
  * Turns a prompt into an accepted spec with a bounded number of model calls. Malformed output and unknown
  * package names are retried with feedback; capability violations end the request without substitution.
  */
@@ -55,6 +71,8 @@ export async function runGenerationLoop(deps: GenerationDeps): Promise<Generatio
     { role: "system", content: buildSystemPrompt(deps.preferences) },
     { role: "user", content: buildUserMessage(deps.prompt) },
   ];
+  // Include explicit package lists in the contract even on the first model response.
+  const required = explicitPackages(deps.prompt);
   let lastMissing: { distroLabel: string; names: string[] } | null = null;
 
   for (let attempt = 1; attempt <= deps.maxAttempts; attempt++) {
@@ -95,6 +113,15 @@ export async function runGenerationLoop(deps: GenerationDeps): Promise<Generatio
       continue;
     }
 
+    const omitted = [...required].filter(name => !evaluation.spec.packages.includes(name));
+    if (omitted.length) {
+      record.outcome = "unsupported";
+      record.issues = ["Omitted requested packages: " + omitted.join(", ")];
+      return { kind: "unsupported", reasons: omitted.map(name => ({
+        requirement: "Package " + name,
+        reason: "The proposed configuration omitted this package. Confirm an available alternative or edit the package list.",
+      })), attempts };
+    }
     let resolution: PackageResolution | null;
     try {
       resolution = await deps.resolvePackages(evaluation.spec);
@@ -122,6 +149,10 @@ export async function runGenerationLoop(deps: GenerationDeps): Promise<Generatio
           content: buildRepairMessage([
             `These packages do not exist in the official ${distroLabel} archive for amd64: ${resolution.missing.join(", ")}.`,
             "Replace each with the exact official binary package name. If no official package provides the requested software, add it to unsupported instead.",
+            // Only names the user typed are fixed; the model may correct its own guesses.
+            ...(required.size
+              ? [`Do not rename or remove packages the user explicitly listed: ${[...required].join(", ")}. If one is unavailable, add it to unsupported.`]
+              : []),
           ]),
         },
       );
@@ -143,7 +174,7 @@ export async function runGenerationLoop(deps: GenerationDeps): Promise<Generatio
       kind: "unsupported",
       reasons: lastMissing.names.map((name) => ({
         requirement: `Package ${name}`,
-        reason: `No package named ${name} exists in the official ${lastMissing!.distroLabel} archive.`,
+        reason: `No package named ${name} exists in the official ${lastMissing!.distroLabel} archive.` + packageHint(name, lastMissing!.distroLabel.toLowerCase().startsWith("debian") ? "debian" : "ubuntu"),
       })),
       attempts,
     };

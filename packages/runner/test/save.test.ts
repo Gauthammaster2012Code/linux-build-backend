@@ -185,10 +185,10 @@ describe("planAssets", () => {
       10,
     );
     expect(items).toEqual([
-      { name: "a.iso.part01", file: "/w/a.iso", start: 0, size: 10 },
-      { name: "a.iso.part02", file: "/w/a.iso", start: 10, size: 10 },
-      { name: "a.iso.part03", file: "/w/a.iso", start: 20, size: 5 },
-      { name: "b.txt", file: "/w/b.txt", start: 0, size: 10 },
+      { name: "a.iso.part01", file: path.join("/w", "a.iso"), start: 0, size: 10 },
+      { name: "a.iso.part02", file: path.join("/w", "a.iso"), start: 10, size: 10 },
+      { name: "a.iso.part03", file: path.join("/w", "a.iso"), start: 20, size: 5 },
+      { name: "b.txt", file: path.join("/w", "b.txt"), start: 0, size: 10 },
     ]);
   });
 
@@ -211,7 +211,7 @@ describe("readSaveEnv", () => {
     expect(isSaveMode({ LINXGEN_ATTEMPT_ID: "a" })).toBe(false);
   });
   it("reads and validates the save environment", () => {
-    expect(readSaveEnv(base)).toMatchObject({ apiUrl: "https://x.convex.site", saveAttemptId: "abc123", workRoot: "/tmp/r/linxgen-save" });
+    expect(readSaveEnv(base)).toMatchObject({ apiUrl: "https://x.convex.site", saveAttemptId: "abc123", workRoot: path.join(base.RUNNER_TEMP, "linxgen-save") });
     expect(() => readSaveEnv({ ...base, LINXGEN_SAVE_ATTEMPT_ID: "../x" })).toThrow(/malformed/);
     expect(() => readSaveEnv({ ...base, LINXGEN_API_URL: "http://x" })).toThrow(/https/);
   });

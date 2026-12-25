@@ -1,0 +1,5 @@
+# Keep Linux scripts and files copied into images usable from Windows checkouts.
+*.sh text eol=lf
+builder/**/Dockerfile text eol=lf
+builder/**/*.service text eol=lf
+builder/**/*.sources text eol=lf

@@ -42,6 +42,9 @@ async function resolveProviderSelection(ctx: MutationCtx, profile: Doc<"profiles
     return { source: "personal" as const, connectionId: conn._id, kind: conn.provider, model: conn.model };
   }
   const platform = platformAi();
+  if (!platform.apiKey?.trim()) {
+    throw appError("PROVIDER_MISSING", "Platform AI is not configured. Choose a personal connection in Settings.");
+  }
   return { source: "platform" as const, kind: platform.provider, model: platform.model };
 }
 
@@ -73,7 +76,7 @@ async function enforceSubmissionQuotas(ctx: MutationCtx, profile: Doc<"profiles"
 export async function startGeneration(
   ctx: MutationCtx,
   profile: Doc<"profiles">,
-  args: { prompt: string; clientRequestId: string; preferences?: unknown; projectId?: Id<"projects">; retryOfBuildId?: Id<"builds"> },
+  args: { reviewOnly?: boolean; prompt: string; clientRequestId: string; preferences?: unknown; projectId?: Id<"projects">; retryOfBuildId?: Id<"builds"> },
 ) {
   const provider = await resolveProviderSelection(ctx, profile);
   await enforceSubmissionQuotas(ctx, profile, provider.source);
@@ -95,6 +98,7 @@ export async function startGeneration(
     projectId,
     clientRequestId: args.clientRequestId,
     retryOfBuildId: args.retryOfBuildId,
+    reviewOnly: args.reviewOnly,
     title: projectNameFromPrompt(args.prompt),
     status: "generating",
     statusChangedAt: now,
@@ -138,23 +142,44 @@ export async function startGeneration(
   return buildId;
 }
 
-/** Saves the request and starts generation in the background. Repeated submissions with the same clientRequestId return the same build. */
+/** A member's request IDs are shared by new submissions and retries. Only replay the same operation. */
+export async function findReplay(
+  ctx: MutationCtx,
+  ownerId: Id<"profiles">,
+  clientRequestId: string,
+  operation: { retryOf: Id<"builds"> } | { reviewOnly?: boolean; prompt: string; preferences?: unknown; projectId?: Id<"projects"> },
+) {
+  if (!CLIENT_REQUEST_ID.test(clientRequestId)) throw appError("INVALID_REQUEST", "Invalid request id.");
+  const existing = await ctx.db
+    .query("builds")
+    .withIndex("by_owner_client", (q) => q.eq("ownerId", ownerId).eq("clientRequestId", clientRequestId))
+    .unique();
+  if (!existing) return null;
+  if ("retryOf" in operation) {
+    if (existing.retryOfBuildId === operation.retryOf) return existing._id;
+  } else if (!existing.retryOfBuildId && existing.generationRequestId) {
+    const request = await ctx.db.get(existing.generationRequestId);
+    if (
+      Boolean(operation.reviewOnly) === Boolean(existing.reviewOnly) &&
+      request?.prompt === operation.prompt &&
+      (!operation.projectId || operation.projectId === existing.projectId) &&
+      canonicalJson(request.preferences ?? {}) === canonicalJson(operation.preferences ?? {})
+    ) return existing._id;
+  }
+  throw appError("REQUEST_CONFLICT", "This request ID belongs to a different build. Reload before submitting a new request.");
+}
+
+/** Saves the request and starts generation in the background. Replaying an identical request returns the same build. */
 export const submit = mutation({
   args: {
     prompt: v.string(),
+    reviewOnly: v.optional(v.boolean()),
     clientRequestId: v.string(),
     preferences: v.optional(v.any()),
     projectId: v.optional(v.id("projects")),
   },
   handler: async (ctx, args) => {
     const profile = await requireMember(ctx);
-    if (!CLIENT_REQUEST_ID.test(args.clientRequestId)) throw appError("INVALID_REQUEST", "Invalid request id.");
-    const existing = await ctx.db
-      .query("builds")
-      .withIndex("by_owner_client", (q) => q.eq("ownerId", profile._id).eq("clientRequestId", args.clientRequestId))
-      .unique();
-    if (existing) return { buildId: existing._id, deduplicated: true };
-
     const prompt = args.prompt.trim();
     if (prompt.length < 3) throw appError("INVALID_PROMPT", "Describe the system you want to build.");
     if (prompt.length > SPEC_LIMITS.maxPromptLength) {
@@ -166,8 +191,11 @@ export const submit = mutation({
       if (!parsed.success) throw appError("INVALID_PREFERENCES", "Advanced defaults are invalid.");
       preferences = Object.keys(parsed.data).length > 0 ? parsed.data : undefined;
     }
+    const replay = await findReplay(ctx, profile._id, args.clientRequestId, { prompt, preferences, projectId: args.projectId, reviewOnly: args.reviewOnly });
+    if (replay) return { buildId: replay, deduplicated: true };
     const buildId = await startGeneration(ctx, profile, {
       prompt,
+      reviewOnly: args.reviewOnly,
       clientRequestId: args.clientRequestId,
       preferences,
       projectId: args.projectId,
@@ -253,11 +281,13 @@ export const storeCachedPackages = internalMutation({
   },
 });
 
-async function resolveWithCache(ctx: ActionCtx, spec: BuildSpec): Promise<PackageResolution | null> {
+async function resolveWithCache(ctx: ActionCtx, spec: BuildSpec, metrics: { hits: number; lookups: number }): Promise<PackageResolution | null> {
   if (packageResolutionMode() === "runner-only") return null;
   const info = getDistroInfo(spec.distro);
   const distroKey = `${info.family}-${info.release}`;
   const cached = await ctx.runQuery(internal.generation.getCachedPackages, { distroKey, names: spec.packages });
+  metrics.lookups += spec.packages.length;
+  metrics.hits += cached.length;
   const cachedNames = new Set(cached.map((c) => c.name));
   const toFetch = spec.packages.filter((p) => !cachedNames.has(p));
   const fetched = await resolvePackagesInArchive(spec.distro, toFetch);
@@ -305,6 +335,7 @@ export const run = internalAction({
     }
 
     const jsonSchema = aiResponseJsonSchema();
+    const resolution = { durationMs: 0, hits: 0, lookups: 0 };
     let outcome: GenerationOutcome;
     try {
       outcome = await runGenerationLoop({
@@ -313,7 +344,14 @@ export const run = internalAction({
         maxAttempts: TIMING.maxAiAttempts,
         callModel: (messages) =>
           chatJson({ provider: request.provider.kind, apiKey: apiKey!, model: request.provider.model, messages, jsonSchema }),
-        resolvePackages: (spec) => resolveWithCache(ctx, spec),
+        resolvePackages: async (spec) => {
+          const started = Date.now();
+          try {
+            return await resolveWithCache(ctx, spec, resolution);
+          } finally {
+            resolution.durationMs += Date.now() - started;
+          }
+        },
         shouldContinue: (phase, attempt) => ctx.runMutation(internal.generation.setPhase, { buildId: request.buildId, phase, attempt }),
       });
     } catch (e) {
@@ -332,6 +370,7 @@ export const run = internalAction({
       outcome: outcome as unknown as Record<string, unknown>,
       resolvedSpec: resolved,
       specHash,
+      resolution,
       packageResolution: packageResolutionMode(),
     });
   },
@@ -341,6 +380,7 @@ export const complete = internalMutation({
   args: {
     generationRequestId: v.id("generationRequests"),
     outcome: v.any(),
+    resolution: v.optional(v.object({ durationMs: v.number(), hits: v.number(), lookups: v.number() })),
     resolvedSpec: v.optional(v.any()),
     specHash: v.optional(v.string()),
     packageResolution: v.optional(v.union(v.literal("archive"), v.literal("runner-only"))),
@@ -348,18 +388,21 @@ export const complete = internalMutation({
   handler: async (ctx, args) => {
     const outcome = args.outcome as GenerationOutcome;
     const request = await ctx.db.get(args.generationRequestId);
-    if (!request) return;
+    if (!request || request.completedAt !== undefined) return;
     const now = Date.now();
     const attempts = outcome.attempts ?? [];
     await ctx.db.patch(request._id, {
       attempts,
-      status: outcome.kind === "accepted" ? "completed" : outcome.kind === "cancelled" ? "cancelled" : "failed",
+      // A late provider response can report usage, but must never undo cancellation.
+      status: request.status === "cancelled" || outcome.kind === "cancelled" ? "cancelled"
+        : outcome.kind === "accepted" ? "completed" : "failed",
       completedAt: now,
     });
     const usage = await ctx.db
       .query("usageRecords")
       .withIndex("by_owner_kind_at", (q) => q.eq("ownerId", request.ownerId).eq("kind", "ai_generation").eq("at", request.createdAt))
-      .first();
+      .filter((q) => q.eq(q.field("buildId"), request.buildId))
+      .unique();
     if (usage) {
       await ctx.db.patch(usage._id, {
         modelCalls: attempts.length,
@@ -371,6 +414,7 @@ export const complete = internalMutation({
     const build = await ctx.db.get(request.buildId);
     if (!build || (build.status !== "generating" && build.status !== "validating")) return;
 
+    if (args.resolution) await ctx.db.patch(build._id, { resolution: args.resolution });
     if (outcome.kind === "cancelled") return;
     if (outcome.kind === "unsupported") {
       await failBuild(
@@ -411,6 +455,12 @@ export const complete = internalMutation({
     });
     const project = await ctx.db.get(request.projectId);
     if (project) await ctx.db.patch(project._id, { name: spec.name, updatedAt: now });
+    if (build.reviewOnly) {
+      await transitionBuild(ctx, build._id, "ready_for_review", { specRevisionId, title: spec.name }, {
+        message: "Configuration saved. Review the revision and start it when ready.",
+      });
+      return;
+    }
     const info = getDistroInfo(spec.distro);
     await transitionBuild(
       ctx,

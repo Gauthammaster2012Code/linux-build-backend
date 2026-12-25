@@ -5,14 +5,17 @@ import { resolveSpecDefaults, type BuildSpec, type FinishRequest } from "@linxge
 import betterAuthTest from "@convex-dev/better-auth/test";
 import { api, components, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
+import { sha256Hex } from "../convex/lib/crypto";
 import { issueInvitation } from "../convex/lib/invites";
 import schema from "../convex/schema";
 import { modules } from "../convex/test.setup";
 
 beforeEach(() => {
+  vi.stubEnv("PLATFORM_OLLAMA_API_KEY", "test-only");
   vi.useFakeTimers();
 });
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.useRealTimers();
 });
 
@@ -106,16 +109,16 @@ async function startRunning(t: T, buildId: Id<"builds">, cap = "cap-hash-1", run
   return attemptId;
 }
 
-async function upload(t: T, attemptId: Id<"attempts">, cap: string, kind: "iso" | "container" | "log" | "manifest", size = 100) {
+async function upload(t: T, attemptId: Id<"attempts">, cap: string, kind: "iso" | "container" | "log" | "manifest", size = 100, output = "iso") {
   const start = await t.mutation(internal.runner.recordUploadStart, {
     attemptId,
     capabilityHash: cap,
     kind,
-    fileName: `out-${kind}.bin`,
+    fileName: kind === "manifest" ? `out-${output}-manifest.json` : `out-${kind}.bin`,
     sizeBytes: size,
     sha256: "f".repeat(64),
     contentType: "application/gzip",
-    storageKey: `k/${kind}`,
+    storageKey: `k/${kind}/${output}`,
     storageUploadId: `up-${kind}`,
     partSizeBytes: 64,
     partCount: 2,
@@ -124,6 +127,14 @@ async function upload(t: T, attemptId: Id<"attempts">, cap: string, kind: "iso" 
   const done = await t.mutation(internal.runner.completeUpload, { attemptId, capabilityHash: cap, uploadId: start.uploadId, actualSizeBytes: size });
   if (!done.ok) throw new Error("upload complete failed");
   return start.uploadId as string;
+}
+
+async function evidence(t: T, attemptId: Id<"attempts">, cap: string, output: string) {
+  return {
+    manifestUploadId: await upload(t, attemptId, cap, "manifest", 100, output),
+    artifactSha256: "f".repeat(64),
+    manifestSha256: "f".repeat(64),
+  };
 }
 
 const passIso = { biosBoot: "passed", uefiBoot: "passed", requestedPackagesPresent: true } as const;
@@ -236,6 +247,60 @@ describe("submission", () => {
     expect(build.status).toBe("generating");
   });
 
+  it("rejects an unconfigured platform before creating work or charging usage", async () => {
+    const t = newTest();
+    const { as } = await addMember(t, 1);
+    vi.stubEnv("PLATFORM_OLLAMA_API_KEY", "");
+    const args = { prompt: "a box", clientRequestId: "no-platform-key" };
+    await expect(as.mutation(api.generation.submit, args)).rejects.toThrow(/not configured/);
+    for (const table of ["projects", "builds", "generationRequests", "usageRecords"] as const) {
+      expect(await t.run((ctx) => ctx.db.query(table).first())).toBeNull();
+    }
+    vi.stubEnv("PLATFORM_OLLAMA_API_KEY", "test-only");
+    await expect(as.mutation(api.generation.submit, args)).resolves.toMatchObject({ deduplicated: false });
+  });
+
+  it("only replays the original operation, including after provider configuration changes", async () => {
+    const t = newTest();
+    const { as } = await addMember(t, 1);
+    const args = { prompt: "a box", clientRequestId: "shared-request-id", preferences: { profile: "minimal" } };
+    const { buildId } = await as.mutation(api.generation.submit, args);
+    vi.stubEnv("PLATFORM_OLLAMA_API_KEY", "");
+    await expect(as.mutation(api.generation.submit, { ...args, prompt: " a box " })).resolves.toEqual({ buildId, deduplicated: true });
+    for (const change of [{ prompt: "different" }, { preferences: { profile: "xfce" } }]) {
+      await expect(as.mutation(api.generation.submit, { ...args, ...change })).rejects.toThrow(/different build/);
+    }
+    await expect(as.mutation(api.builds.retry, { buildId, clientRequestId: args.clientRequestId })).rejects.toThrow(/different build/);
+    expect(await t.run((ctx) => ctx.db.query("usageRecords").collect())).toHaveLength(1);
+  });
+
+  it("attributes simultaneous requests independently and ignores duplicate completions", async () => {
+    const t = newTest();
+    const { as } = await addMember(t, 1);
+    const submit = (clientRequestId: string) => as.mutation(api.generation.submit, { clientRequestId, prompt: "a box" });
+    const a = await submit("concurrent-a");
+    const b = await submit("concurrent-b");
+    const generationRequestId = (await t.run((ctx) => ctx.db.get(b.buildId)))!.generationRequestId!;
+    await as.mutation(api.builds.cancel, { buildId: b.buildId });
+    const attempt = { attempt: 1, outcome: "error", issues: [], inputTokens: 7, outputTokens: 3 };
+    const outcome = { kind: "failed", code: "provider_error", message: "late response" };
+    const usage = () => t.run((ctx) => ctx.db.query("usageRecords").collect());
+    const submitted = await usage();
+    // Both requests share a timestamp, so completion has to tell them apart by build.
+    expect(submitted[0]!.at).toBe(submitted[1]!.at);
+    vi.advanceTimersByTime(1_000);
+    await t.mutation(internal.generation.complete, { generationRequestId, outcome: { ...outcome, attempts: [attempt] } });
+    const completed = await t.run((ctx) => ctx.db.get(generationRequestId));
+    vi.advanceTimersByTime(1_000);
+    await t.mutation(internal.generation.complete, { generationRequestId, outcome: { ...outcome, attempts: [] } });
+    expect(await t.run((ctx) => ctx.db.get(generationRequestId))).toEqual(completed);
+    const records = await usage();
+    expect(records.map((r) => r.at)).toEqual(submitted.map((r) => r.at));
+    expect(records.find((r) => r.buildId === a.buildId)?.modelCalls).toBe(0);
+    expect(records.find((r) => r.buildId === b.buildId)).toMatchObject({ modelCalls: 1, inputTokens: 7, outputTokens: 3 });
+    expect(await t.run((ctx) => ctx.db.get(generationRequestId))).toMatchObject({ status: "cancelled", attempts: [attempt] });
+  });
+
   it("enforces the unfinished build quota", async () => {
     const t = newTest();
     const { as } = await addMember(t, 1);
@@ -254,6 +319,10 @@ describe("submission", () => {
     await upload(t, attemptId, "cap-hash-1", "log");
     const artifact = await t.run((ctx) => ctx.db.query("artifacts").first());
     await expect(other.as.query(internal.artifacts.getForDownload, { artifactId: artifact!._id })).rejects.toThrow(/not found/);
+    await expect(owner.as.query(internal.artifacts.getForDownload, { artifactId: artifact!._id })).rejects.toThrow(/verification/);
+    expect((await owner.as.query(api.builds.get, { buildId })).artifacts[0]?.downloadable).toBe(false);
+    // Historical ancillary files predate the readback requirement.
+    await t.run((ctx) => ctx.db.patch(artifact!._id, { readbackPending: undefined }));
     await expect(owner.as.query(internal.artifacts.getForDownload, { artifactId: artifact!._id })).resolves.toMatchObject({ fileName: "out-log.bin" });
   });
 
@@ -285,7 +354,7 @@ describe("submission", () => {
 });
 
 describe("scheduling and dispatch claims", () => {
-  it("starts at most one build per user and two globally", async () => {
+  it.each(["sequential", "concurrent"])("starts at most one build per user and two globally with %s ticks", async (mode) => {
     const t = newTest();
     const u1 = await addMember(t, 1);
     const u2 = await addMember(t, 2);
@@ -294,8 +363,13 @@ describe("scheduling and dispatch claims", () => {
     const b = await submitAccepted(t, u1.as);
     const c = await submitAccepted(t, u2.as);
     const d = await submitAccepted(t, u3.as);
-    await t.mutation(internal.orchestrator.tick, {});
-    await t.mutation(internal.orchestrator.tick, {});
+    const tick = () => t.mutation(internal.orchestrator.tick, {});
+    if (mode === "concurrent") {
+      await Promise.all([tick(), tick(), tick()]);
+    } else {
+      await tick();
+      await tick();
+    }
     const statuses = await t.run(async (ctx) => Promise.all([a, b, c, d].map(async (id) => (await ctx.db.get(id))!.status)));
     expect(statuses).toEqual(["preparing", "queued", "preparing", "queued"]);
     expect(await t.run((ctx) => ctx.db.query("attempts").collect())).toHaveLength(2);
@@ -362,15 +436,15 @@ describe("runner callbacks", () => {
       capabilityHash: "cap",
       body: {
         ...finishBody([
-          { output: "iso", status: "verified", artifactUploadId: iso, verification: passIso, installedPackageCount: 400, requestedPackages: req },
-          { output: "container", status: "verified", artifactUploadId: ctr, verification: passContainer, installedPackageCount: 120, requestedPackages: req },
+          { output: "iso", status: "verified", artifactUploadId: iso, ...await evidence(t, attemptId, "cap", "iso"), verification: passIso, installedPackageCount: 400, requestedPackages: req },
+          { output: "container", status: "verified", artifactUploadId: ctr, ...await evidence(t, attemptId, "cap", "container"), verification: passContainer, installedPackageCount: 120, requestedPackages: req },
         ]),
         logUploadId: log,
       },
     });
     expect(result).toMatchObject({ ok: true, buildStatus: "succeeded" });
     const view = await as.query(api.builds.get, { buildId });
-    expect(view.artifacts.filter((a) => a.downloadable).map((a) => a.kind).sort()).toEqual(["container", "iso", "log"]);
+    expect(view.artifacts.filter((a) => a.downloadable).map((a) => a.kind).sort()).toEqual(["container", "iso", "log", "manifest", "manifest"]);
     const logs = await as.query(api.builds.logs, { buildId, paginationOpts: { numItems: 10, cursor: null } });
     expect(logs.page.flatMap((b) => b.lines)).toContain("line 1");
 
@@ -401,7 +475,7 @@ describe("runner callbacks", () => {
       attemptId,
       capabilityHash: "cap",
       body: finishBody([
-        { output: "iso", status: "verified", artifactUploadId: iso, verification: passIso, installedPackageCount: 1, requestedPackages: [] },
+        { output: "iso", status: "verified", artifactUploadId: iso, ...await evidence(t, attemptId, "cap", "iso"), verification: passIso, installedPackageCount: 1, requestedPackages: [{ name: "git", version: "1" }] },
         {
           output: "container",
           status: "failed",
@@ -418,7 +492,7 @@ describe("runner callbacks", () => {
     expect(view.failure?.code).toBe("partial_outputs");
     expect(view.outputResults.map((r) => r.status)).toEqual(["verified", "failed"]);
     const byKind = Object.fromEntries(view.artifacts.map((a) => [a.kind, a.downloadable]));
-    expect(byKind).toEqual({ iso: true, container: false });
+    expect(byKind).toEqual({ iso: true, container: false, manifest: true });
   });
 
   it("does not trust a verified claim without boot tests or uploads", async () => {
@@ -437,6 +511,27 @@ describe("runner callbacks", () => {
     expect(result).toMatchObject({ buildStatus: "failed" });
   });
 
+  it.each(["artifactSha256", "manifestSha256"])("blocks mismatched %s after upload", async (field) => {
+    const t = newTest();
+    const { as } = await addMember(t, 1);
+    const buildId = await submitAccepted(t, as, { ...SPEC, outputs: ["container"] });
+    const attemptId = await startRunning(t, buildId, "cap");
+    await t.mutation(internal.runner.recordEvents, { attemptId, capabilityHash: "cap", seq: 0, stage: "uploading", events: [], logLines: [] });
+    const artifactUploadId = await upload(t, attemptId, "cap", "container");
+    const proof = await evidence(t, attemptId, "cap", "container");
+    const result = await t.mutation(internal.runner.finish, {
+      attemptId, capabilityHash: "cap",
+      body: finishBody([{
+        output: "container", status: "verified", artifactUploadId, ...proof, [field]: "0".repeat(64),
+        verification: passContainer, installedPackageCount: 1, requestedPackages: [{ name: "git", version: "1" }],
+      }]),
+    });
+    expect(result).toMatchObject({ buildStatus: "failed" });
+    const view = await as.query(api.builds.get, { buildId });
+    expect(view.artifacts.find(a => a.kind === "container")?.downloadable).toBe(false);
+    expect(view.artifacts.find(a => a.kind === "manifest")?.downloadable).toBe(field !== "manifestSha256");
+  });
+
   it("rejects success reported before the upload stage", async () => {
     const t = newTest();
     const { as } = await addMember(t, 1);
@@ -446,7 +541,7 @@ describe("runner callbacks", () => {
     const result = await t.mutation(internal.runner.finish, {
       attemptId,
       capabilityHash: "cap",
-      body: finishBody([{ output: "container", status: "verified", artifactUploadId: ctr, verification: passContainer, installedPackageCount: 1, requestedPackages: [] }]),
+      body: finishBody([{ output: "container", status: "verified", artifactUploadId: ctr, ...await evidence(t, attemptId, "cap", "container"), verification: passContainer, installedPackageCount: 1, requestedPackages: [{ name: "git", version: "1" }] }]),
     });
     expect(result).toMatchObject({ buildStatus: "failed" });
     expect((await as.query(api.builds.get, { buildId })).failure?.code).toBe("internal_error");
@@ -488,6 +583,8 @@ describe("retry", () => {
     expect(retry!.retryOfBuildId).toBe(buildId);
     const again = await as.mutation(api.builds.retry, { buildId, clientRequestId: "retry-abcdef" });
     expect(again.buildId).toBe(retryId);
+    await expect(as.mutation(api.builds.retry, { buildId: retryId, clientRequestId: "retry-abcdef" })).rejects.toThrow(/different build/);
+    await expect(as.mutation(api.generation.submit, { prompt: "a dev box", clientRequestId: "retry-abcdef" })).rejects.toThrow(/different build/);
   });
 });
 
@@ -605,8 +702,8 @@ describe("failure classification", () => {
       body: {
         ...finishBody(
           [
-            { output: "iso", status: "verified", artifactUploadId: iso, verification: passIso, installedPackageCount: 1, requestedPackages: [] },
-            { output: "container", status: "verified", artifactUploadId: ctr, verification: passContainer, installedPackageCount: 1, requestedPackages: [] },
+            { output: "iso", status: "verified", artifactUploadId: iso, ...await evidence(t, attemptId, "cap", "iso"), verification: passIso, installedPackageCount: 1, requestedPackages: [{ name: "git", version: "1" }] },
+            { output: "container", status: "verified", artifactUploadId: ctr, ...await evidence(t, attemptId, "cap", "container"), verification: passContainer, installedPackageCount: 1, requestedPackages: [{ name: "git", version: "1" }] },
           ],
           "failed",
         ),
@@ -749,15 +846,14 @@ async function succeededBuild(t: T, as: ReturnType<T["withIdentity"]>, cap = "ca
   await t.mutation(internal.runner.recordEvents, { attemptId, capabilityHash: cap, seq: 0, stage: "uploading", events: [], logLines: [] });
   const iso = await upload(t, attemptId, cap, "iso");
   const ctr = await upload(t, attemptId, cap, "container");
-  const manifest = await upload(t, attemptId, cap, "manifest");
   const log = await upload(t, attemptId, cap, "log");
   const result = await t.mutation(internal.runner.finish, {
     attemptId,
     capabilityHash: cap,
     body: {
       ...finishBody([
-        { output: "iso", status: "verified", artifactUploadId: iso, manifestUploadId: manifest, verification: passIso, installedPackageCount: 1, requestedPackages: [] },
-        { output: "container", status: "verified", artifactUploadId: ctr, verification: passContainer, installedPackageCount: 1, requestedPackages: [] },
+        { output: "iso", status: "verified", artifactUploadId: iso, ...await evidence(t, attemptId, cap, "iso"), verification: passIso, installedPackageCount: 1, requestedPackages: [{ name: "git", version: "1" }] },
+        { output: "container", status: "verified", artifactUploadId: ctr, ...await evidence(t, attemptId, cap, "container"), verification: passContainer, installedPackageCount: 1, requestedPackages: [{ name: "git", version: "1" }] },
       ]),
       logUploadId: log,
     },
@@ -848,12 +944,12 @@ describe("temporary storage budget and retention", () => {
       attemptId,
       capabilityHash: "cap",
       body: finishBody([
-        { output: "iso", status: "verified", artifactUploadId: iso, verification: passIso, installedPackageCount: 1, requestedPackages: [] },
-        { output: "container", status: "verified", artifactUploadId: ctr, verification: passContainer, installedPackageCount: 1, requestedPackages: [] },
+        { output: "iso", status: "verified", artifactUploadId: iso, ...await evidence(t, attemptId, "cap", "iso"), verification: passIso, installedPackageCount: 1, requestedPackages: [{ name: "git", version: "1" }] },
+        { output: "container", status: "verified", artifactUploadId: ctr, ...await evidence(t, attemptId, "cap", "container"), verification: passContainer, installedPackageCount: 1, requestedPackages: [{ name: "git", version: "1" }] },
       ]),
     });
     const view = await as.query(api.builds.get, { buildId });
-    expect(view.artifacts.map((a) => a.expiresAt)).toEqual([finishedAt + 24 * 3600_000, finishedAt + 24 * 3600_000]);
+    expect(view.artifacts.map((a) => a.expiresAt)).toEqual(Array(4).fill(finishedAt + 24 * 3600_000));
     expect((await as.query(api.builds.dashboard, {})).usage.artifactRetentionHours).toBe(24);
   });
 
@@ -868,13 +964,13 @@ describe("temporary storage budget and retention", () => {
       const expiresAt = Math.max(...(await as.query(api.builds.get, { buildId })).artifacts.map((a) => a.expiresAt));
       vi.setSystemTime(expiresAt + 1);
       const held = await t.query(internal.maintenance.cleanupCandidates, {});
-      // The ISO, container and ISO manifest are part of the save; only the log may go.
-      expect(held.held).toBe(3);
+      // The ISO, container and both manifests are part of the save; only the log may go.
+      expect(held.held).toBe(4);
       expect(held.expired).toHaveLength(1);
       vi.setSystemTime(expiresAt + 6 * 3600_000 + 1);
       const released = await t.query(internal.maintenance.cleanupCandidates, {});
       expect(released).toMatchObject({ held: 0 });
-      expect(released.expired).toHaveLength(4);
+      expect(released.expired).toHaveLength(5);
     } finally {
       withoutStorageApp();
     }
@@ -925,7 +1021,7 @@ describe("saving builds to GitHub", () => {
     const { saveAttemptId, claim } = await claimSave(t, saveId);
     expect(claim.ok).toBe(true);
     if (!claim.ok) throw new Error("claim failed");
-    expect(claim.files.map((f) => f.kind)).toEqual(["iso", "manifest", "container"]);
+    expect(claim.files.map((f) => f.kind)).toEqual(["iso", "manifest", "container", "manifest"]);
     expect(claim.connection).toEqual({ installationId: 3, repoId: 7, repoOwner: "octo", repoName: "storage" });
     expect(claim.release).toMatchObject({ owner: "octo", repo: "storage", tag: `linxgen-${buildId}` });
     expect(claim.release.body).toContain(claim.release.marker);
@@ -1179,5 +1275,100 @@ describe("connecting GitHub storage", () => {
     );
     expect(await as.action(api.githubStorage.completeConnect, { code: "code-123", state })).toMatchObject({ ok: false, code: "not_installed" });
     expect((await as.query(api.githubStorage.status, {})).connection).toBeNull();
+  });
+});
+
+describe("v3 lifecycle", () => {
+  it("saves an AI review without dispatch and scopes idempotency to the mode", async () => {
+    const t = newTest();
+    const { as } = await addMember(t, 1);
+    const args = { prompt: "a dev box", clientRequestId: "only-review" };
+    const { buildId } = await as.mutation(api.generation.submit, { ...args, reviewOnly: true });
+    await expect(as.mutation(api.generation.submit, args)).rejects.toThrow(/different build/);
+    const row = (await t.run(ctx => ctx.db.get(buildId)))!;
+    vi.setSystemTime(Date.now() + 250);
+    await t.mutation(internal.generation.complete, {
+      generationRequestId: row.generationRequestId!,
+      outcome: { kind: "accepted", spec: SPEC, inferredDefaults: [], resolvedPackages: [], attempts: [] },
+      resolvedSpec: resolveSpecDefaults(SPEC), specHash: "1".repeat(64), resolution: { hits: 1, lookups: 2, durationMs: 12 },
+    });
+    expect((await as.query(api.builds.get, { buildId })).status).toBe("ready_for_review");
+    expect(await as.query(api.builds.telemetry, { buildId })).toMatchObject({ durationMs: 250, packageCacheHitRate: 0.5, resolutionMs: 12 });
+    expect(await t.mutation(internal.orchestrator.tick, {})).toEqual({ started: 0 });
+    expect((await as.query(api.builds.dashboard, {})).usage.unfinishedBuilds).toBe(0);
+  });
+
+  it("bounds queue residence even without a worker", async () => {
+    const t = newTest();
+    const { as } = await addMember(t, 1);
+    const buildId = await submitAccepted(t, as);
+    vi.setSystemTime(Date.now() + 86400001);
+    expect(await t.mutation(internal.orchestrator.tick, {})).toEqual({ started: 0 });
+    expect((await as.query(api.builds.get, { buildId })).status).toBe("timed_out");
+  });
+
+  it.each(["missing package", "wrong digest", "wrong manifest", "expired artifact"])("rejects %s despite passing boot flags", async defect => {
+    const t = newTest();
+    const { as } = await addMember(t, 1);
+    const buildId = await submitAccepted(t, as, { ...SPEC, outputs: ["iso"] });
+    const attemptId = await startRunning(t, buildId, "cap");
+    await t.mutation(internal.runner.recordEvents, { attemptId, capabilityHash: "cap", seq: 0, stage: "uploading", events: [], logLines: [] });
+    const iso = await upload(t, attemptId, "cap", "iso");
+    const proof = await evidence(t, attemptId, "cap", defect === "wrong manifest" ? "container" : "iso");
+    if (defect === "wrong digest") proof.artifactSha256 = "a".repeat(64);
+    if (defect === "expired artifact") await t.run(async ctx => {
+      const file = (await ctx.db.query("artifacts").first())!;
+      await ctx.db.patch(file._id, { status: "expired" });
+    });
+    const result = await t.mutation(internal.runner.finish, { attemptId, capabilityHash: "cap",
+      body: finishBody([{ output: "iso", status: "verified", artifactUploadId: iso, ...proof, verification: passIso,
+        installedPackageCount: 1, requestedPackages: defect === "missing package" ? [] : [{ name: "git", version: "1" }] }]) });
+    expect(result).toMatchObject({ buildStatus: "failed" });
+    expect((await as.query(api.builds.get, { buildId })).artifacts.find(a => a.kind === "iso")?.verified).toBe(false);
+  });
+});
+
+describe("runner upload endpoint", () => {
+  it("frees the reservation of a wrong-size upload so the runner can try again", async () => {
+    const t = newTest();
+    const { as } = await addMember(t, 1);
+    for (const [k, v] of Object.entries({
+      STORAGE_S3_ENDPOINT: "https://s3.us-west-004.backblazeb2.com",
+      STORAGE_ACCESS_KEY_ID: "k",
+      STORAGE_SECRET_ACCESS_KEY: "s",
+      STORAGE_BUCKET: "b",
+    })) vi.stubEnv(k, v);
+    const buildId = await submitAccepted(t, as);
+    await t.mutation(internal.orchestrator.tick, {});
+    const attemptId = (await t.run((ctx) => ctx.db.get(buildId)))!.currentAttemptId!;
+    const token = `${attemptId}.${"x".repeat(43)}`;
+    const capabilityHash = await sha256Hex(token);
+    await t.mutation(internal.runner.claimAttempt, { attemptId, runId: "1", runAttempt: 1, workflowSha: "a".repeat(40), capabilityHash });
+    const file = {
+      attemptId, capabilityHash, kind: "iso" as const, fileName: "a.iso", sizeBytes: 100, sha256: "f".repeat(64),
+      contentType: "application/x-iso9660-image", storageKey: "k/a.iso", storageUploadId: "up", partSizeBytes: 100, partCount: 1,
+    };
+    const first = await t.mutation(internal.runner.recordUploadStart, file);
+    if (!first.ok) throw new Error("upload start failed");
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      if (req.method === "HEAD") return new Response(null, { headers: { "content-length": "7" } });
+      return new Response("<Result/>");
+    }));
+    try {
+      const res = await t.fetch("/runner/uploads/complete", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ uploadId: first.uploadId, parts: [{ partNumber: 1, etag: '"e"' }] }),
+      });
+      expect(res.status).toBe(422);
+      expect(await res.json()).toMatchObject({ error: "size_mismatch" });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    const again = await t.mutation(internal.runner.recordUploadStart, file);
+    if (!again.ok) throw new Error(again.error);
+    expect(again.duplicateOf).toBeUndefined();
+    expect(again.uploadId).not.toBe(first.uploadId);
   });
 });

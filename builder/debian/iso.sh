@@ -21,7 +21,8 @@ security_mirror=$(read_env_value SECURITY_MIRROR "$env_file")
 validate_package_list "$work/packages.iso.list"
 
 log "installing live-build toolchain"
-apt-get update -q
+apt-get -o APT::Update::Error-Mode=any -o Acquire::Retries=2 update -q
+sha256sum /var/lib/apt/lists/*InRelease >"$work/out/iso-toolchain-releases.tsv"
 apt-get install -y -q --no-install-recommends \
   live-build debootstrap squashfs-tools xorriso grub-pc-bin grub-efi-amd64-bin grub-common \
   mtools dosfstools cpio ca-certificates debian-archive-keyring >/dev/null
@@ -63,6 +64,13 @@ lb config \
 
 cp "$work/packages.iso.list" config/package-lists/linxgen.list.chroot
 
+# live-build's GRUB menu waits for a key forever, which hangs headless machines and the boot tests.
+mkdir -p config/bootloaders/grub-pc
+{
+  echo 'set timeout=3'
+  cat /usr/share/live/build/bootloaders/grub-pc/config.cfg
+} >config/bootloaders/grub-pc/config.cfg
+
 inc=config/includes.chroot
 install -D -m 0755 /builder/rootfs/boot-marker.sh "$inc/usr/local/lib/linxgen/boot-marker.sh"
 install -D -m 0755 /builder/rootfs/configure.sh "$inc/usr/local/lib/linxgen/configure.sh"
@@ -74,6 +82,9 @@ install -D -m 0755 /dev/stdin config/hooks/normal/9000-linxgen.hook.chroot <<'HO
 #!/bin/sh
 set -e
 /usr/local/lib/linxgen/configure.sh /etc/linxgen/build.env
+# Record the signed repository releases now. live-build deletes the package lists before it finishes.
+mkdir -p /usr/share/linxgen
+sha256sum /var/lib/apt/lists/*InRelease >/usr/share/linxgen/releases.tsv
 systemctl enable linxgen-boot-ok.service
 if [ "$(cat /etc/linxgen/profile)" = xfce ]; then
   systemctl set-default graphical.target
@@ -83,11 +94,16 @@ fi
 HOOK
 
 log "running live-build"
+start=$SECONDS
 lb build 2>&1
+printf 'liveBuildSeconds\t%s\n' "$((SECONDS-start))" >>"$work/out/iso-timings.tsv"
+[[ -s $lb_dir/chroot/usr/share/linxgen/releases.tsv ]] || die "live-build recorded no signed repository releases"
+cp "$lb_dir/chroot/usr/share/linxgen/releases.tsv" "$work/out/iso-releases.tsv"
 
 iso=$(find "$lb_dir" -maxdepth 1 -name 'linxgen-*.iso' -print -quit)
 [[ -n $iso ]] || die "live-build did not produce an ISO"
 mv "$iso" "$work/out/linxgen.iso"
-# shellcheck disable=SC2016 # dpkg-query format string, not shell
-chroot "$lb_dir/chroot" dpkg-query -W -f='${Package}\t${Version}\n' >"$work/out/iso-packages.tsv"
+
 rm -rf "$lb_dir"
+
+bash /builder/verify/iso-filesystem.sh "$work"

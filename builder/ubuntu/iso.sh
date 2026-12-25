@@ -19,7 +19,8 @@ name=$(read_env_value IMAGE_LABEL "$env_file")
 validate_package_list "$work/packages.iso.list"
 
 log "installing rootfs toolchain"
-apt-get update -q
+apt-get -o APT::Update::Error-Mode=any -o Acquire::Retries=2 update -q
+sha256sum /var/lib/apt/lists/*InRelease >"$work/out/iso-toolchain-releases.tsv"
 apt-get install -y -q --no-install-recommends \
   debootstrap squashfs-tools xorriso grub-pc-bin grub-efi-amd64-bin grub-common \
   mtools dosfstools ca-certificates ubuntu-keyring >/dev/null
@@ -46,8 +47,10 @@ bind() {
 in_chroot() { chroot "$chroot_dir" env DEBIAN_FRONTEND=noninteractive LC_ALL=C "$@"; }
 
 log "bootstrapping Ubuntu 24.04 rootfs"
+start=$SECONDS
 debootstrap --arch=amd64 --variant=minbase --components=main,universe noble "$chroot_dir" "$mirror"
 
+printf 'bootstrapSeconds\t%s\n' "$((SECONDS-start))" >>"$work/out/iso-timings.tsv"
 mount -t proc proc "$chroot_dir/proc" && mounted+=("$chroot_dir/proc")
 mount -t sysfs sysfs "$chroot_dir/sys" && mounted+=("$chroot_dir/sys")
 bind /dev "$chroot_dir/dev"
@@ -72,11 +75,13 @@ CONF
 # finds no answer on stdin and fails the install; keeping the existing file is the intended answer.
 apt_flags=(-y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
 [[ $recommends == true ]] || apt_flags+=(--no-install-recommends)
-in_chroot apt-get update -q
+in_chroot apt-get -o APT::Update::Error-Mode=any -o Acquire::Retries=2 update -q
 log "installing $(wc -l <"$work/packages.iso.list") packages"
+start=$SECONDS
 xargs -a "$work/packages.iso.list" -r chroot "$chroot_dir" env DEBIAN_FRONTEND=noninteractive LC_ALL=C \
   apt-get install "${apt_flags[@]}" --
 
+printf 'installSeconds\t%s\n' "$((SECONDS-start))" >>"$work/out/iso-timings.tsv"
 install -D -m 0755 /builder/rootfs/boot-marker.sh "$chroot_dir/usr/local/lib/linxgen/boot-marker.sh"
 install -D -m 0755 /builder/rootfs/configure.sh "$chroot_dir/usr/local/lib/linxgen/configure.sh"
 install -D -m 0644 /builder/rootfs/linxgen-boot-ok.service "$chroot_dir/etc/systemd/system/linxgen-boot-ok.service"
@@ -93,6 +98,7 @@ in_chroot update-initramfs -u -k all
 
 # shellcheck disable=SC2016 # dpkg-query format string, not shell
 in_chroot dpkg-query -W -f='${Package}\t${Version}\n' >"$work/out/iso-packages.tsv"
+sha256sum "$chroot_dir"/var/lib/apt/lists/*InRelease >"$work/out/iso-releases.tsv"
 in_chroot apt-get clean
 rm -rf "$chroot_dir/var/lib/apt/lists/"* "$chroot_dir/usr/sbin/policy-rc.d" "$chroot_dir/tmp/"*
 cleanup
@@ -106,7 +112,9 @@ cp "$initrd" "$iso_dir/casper/initrd"
 cp "$work/out/iso-packages.tsv" "$iso_dir/casper/filesystem.manifest"
 
 log "creating SquashFS"
+start=$SECONDS
 mksquashfs "$chroot_dir" "$iso_dir/casper/filesystem.squashfs" -comp xz -noappend -no-progress -e boot/efi
+printf 'compressionSeconds\t%s\n' "$((SECONDS-start))" >>"$work/out/iso-timings.tsv"
 du -sx --block-size=1 "$chroot_dir" | cut -f1 >"$iso_dir/casper/filesystem.size"
 printf 'LinxGen %s - Ubuntu 24.04 LTS amd64\n' "$name" >"$iso_dir/.disk/info"
 
@@ -125,3 +133,5 @@ GRUB
 log "creating hybrid ISO"
 grub-mkrescue -o "$work/out/linxgen.iso" "$iso_dir" -- -volid LINXGEN
 rm -rf "$root"
+
+bash /builder/verify/iso-filesystem.sh "$work"

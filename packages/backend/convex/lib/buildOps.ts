@@ -1,3 +1,4 @@
+import { redactBuildLog } from "@linxgen/spec";
 import {
   ACTIVE_RUNNER_STATUSES,
   BUILD_STATUSES,
@@ -57,7 +58,7 @@ export async function appendEvent(
     source: event.source ?? "system",
     stage: event.stage,
     output: event.output,
-    message: event.message.slice(0, 2000),
+    message: redactBuildLog(event.message).slice(0, 2000),
   });
   const fresh = await ctx.db.get(build._id);
   if (fresh) await ctx.db.patch(build._id, { eventCount: fresh.eventCount + 1 });
@@ -79,6 +80,7 @@ export async function transitionBuild(
   const now = Date.now();
   await ctx.db.patch(buildId, {
     ...patch,
+    stageMs: { ...build.stageMs, [build.status]: (build.stageMs?.[build.status] ?? 0) + Math.max(0, now - build.statusChangedAt) },
     status: to,
     statusChangedAt: now,
     ...(isTerminalStatus(to) ? { finishedAt: now } : {}),
@@ -89,7 +91,7 @@ export async function transitionBuild(
     message: note?.message ?? STATUS_LABELS[to],
     stage: to,
   });
-  if (isTerminalStatus(to) || ACTIVE_RUNNER_STATUSES.includes(build.status)) {
+  if (to === "queued" || isTerminalStatus(to) || ACTIVE_RUNNER_STATUSES.includes(build.status)) {
     // A runner slot may have been freed.
     await ctx.scheduler.runAfter(0, internal.orchestrator.tick, {});
   }
@@ -124,7 +126,7 @@ export async function recordOpsError(
   message: string,
   refs: { buildId?: Id<"builds">; attemptId?: Id<"attempts"> } = {},
 ) {
-  await ctx.db.insert("opsErrors", { at: Date.now(), area, message: message.slice(0, 2000), ...refs });
+  await ctx.db.insert("opsErrors", { at: Date.now(), area, message: redactBuildLog(message).slice(0, 2000), ...refs });
 }
 
 /**

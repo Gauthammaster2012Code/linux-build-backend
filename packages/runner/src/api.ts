@@ -17,7 +17,7 @@ export interface RunnerApiClient {
   events(body: EventsRequest): Promise<{ ok: boolean; cancelRequested: boolean; duplicate?: boolean }>;
   uploadStart(body: UploadStartRequest): Promise<{ uploadId: string; partSizeBytes: number; partCount: number }>;
   uploadParts(uploadId: string, partNumbers: number[]): Promise<{ urls: { partNumber: number; url: string }[]; expiresAt: number }>;
-  uploadComplete(uploadId: string, parts: { partNumber: number; etag: string }[]): Promise<{ artifactId: string }>;
+  uploadComplete(uploadId: string, parts: { partNumber: number; etag: string }[]): Promise<{ artifactId: string; readBackUrl: string }>;
   finish(body: FinishRequest): Promise<{ buildStatus: string }>;
 }
 

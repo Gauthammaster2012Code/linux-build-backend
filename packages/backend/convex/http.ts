@@ -218,11 +218,15 @@ http.route({
     const context = unwrap(await ctx.runQuery(internal.runner.capabilityContext, cap));
     const upload = await ctx.runQuery(internal.runner.getUpload, { uploadId: body.uploadId, attemptId: context.attemptId });
     if (!upload) throw new HttpError(404, "upload_not_found");
-    if (upload.status === "completed" && upload.artifactId) return json(200, { artifactId: upload.artifactId });
+    const storage = new ObjectStorage(storageConfig());
+    const receipt = async (artifactId: string) => json(200, {
+      artifactId,
+      readBackUrl: await storage.presignDownload(upload.storageKey, upload.fileName, TIMING.presignedDownloadSeconds),
+    });
+    if (upload.status === "completed" && upload.artifactId) return receipt(upload.artifactId);
     if (upload.status !== "uploading") throw new HttpError(409, "upload_not_active");
     if (body.parts.length !== upload.partCount) throw new HttpError(422, "missing_parts");
     if (!upload.storageUploadId) throw new HttpError(409, "upload_not_active");
-    const storage = new ObjectStorage(storageConfig());
     const head = await completeOrRecoverUpload(storage, { ...upload, storageUploadId: upload.storageUploadId }, body.parts);
     const result = await ctx.runMutation(internal.runner.completeUpload, {
       ...cap,
@@ -230,10 +234,14 @@ http.route({
       actualSizeBytes: head?.sizeBytes ?? -1,
     });
     if (!result.ok) {
-      if (result.error === "size_mismatch") await storage.deleteObject(upload.storageKey);
+      if (result.error === "size_mismatch") {
+        await storage.deleteObject(upload.storageKey);
+        // The bad object is gone, so free its reserved space now. If the delete throws, maintenance retries it.
+        await ctx.runMutation(internal.maintenance.markUploadAborted, { uploadId: upload._id });
+      }
       throw new HttpError(result.status, result.error);
     }
-    return json(200, { artifactId: result.artifactId });
+    return receipt(result.artifactId);
   }),
 });
 
